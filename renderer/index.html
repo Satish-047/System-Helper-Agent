@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>System Helper</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header>
+        <div class="brand">
+          <button id="back" class="icon-button" type="button" hidden aria-label="Back">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5 8 12l7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div>
+            <p class="eyebrow">On this computer</p>
+            <h1 id="screen-title">Chat</h1>
+          </div>
+        </div>
+        <nav>
+          <div class="model-switch" id="model-switch" role="group" aria-label="Model"></div>
+          <button id="nav-chat" class="icon-button" type="button" hidden aria-label="Chat">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14v9H8l-3 3V6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="nav-cases" class="icon-button" type="button" aria-label="Cases">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h6l2 2h8v9H4V7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="nav-history" class="icon-button" type="button" aria-label="History">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 8v5l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>
+          <div class="bell-wrap">
+            <button id="nav-bell" class="icon-button" type="button" aria-label="Notifications">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15L6 16z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M10 19a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <span id="bell-count" hidden></span>
+            </button>
+            <div id="notices" hidden>
+              <div class="notices-head">
+                <p class="notices-title">Notifications</p>
+                <button id="clear-notices" class="secondary" type="button">Clear</button>
+              </div>
+              <div id="notice-list"></div>
+            </div>
+          </div>
+        </nav>
+      </header>
+      <div id="loader" hidden>
+        <p class="shimmer-row"><span class="live-dot"></span><span id="loader-label" class="shimmer" data-activity-label>Thinking</span></p>
+        <div id="agent-terminal" class="agent-terminal" data-activity-term></div>
+      </div>
+      <main id="view"></main>
+      <form id="composer">
+        <textarea id="message" rows="2" placeholder="Describe the problem on this computer"></textarea>
+        <button type="submit">Send</button>
+      </form>
+    </div>
+
+    <dialog id="popup">
+      <form id="popup-form">
+        <h2 id="popup-title"></h2>
+        <p id="popup-body"></p>
+        <label id="popup-field">
+          <span id="popup-label"></span>
+          <textarea id="popup-input" rows="4"></textarea>
+        </label>
+        <div class="popup-actions">
+          <button id="popup-secondary" type="button"></button>
+          <button id="popup-primary" type="submit"></button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="renderer.js"></script>
+  </body>
+</html>

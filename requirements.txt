@@ -1,0 +1,5 @@
+# sqlite3 is part of the Python standard library.
+# ipykernel runs the orchestrator notebook.
+ipykernel==7.4.0
+# requests is used by the AI client to call the model API.
+requests>=2.31.0
