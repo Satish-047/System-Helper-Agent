@@ -566,6 +566,17 @@ button.danger {
   background: #9d1c1c;
 }
 
+.stop-task {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+}
+
+button.stop-task:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 button.active {
   outline: 2px solid #1f6feb;
 }

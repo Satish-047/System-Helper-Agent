@@ -101,7 +101,7 @@ class Agent2Tests(unittest.TestCase):
                         "id": 8,
                         "tempRoot": root,
                         "pendingTask": "resolve",
-                        "action": "Test action",
+                        "action": "Clean temporary files",
                         "actionDetail": "Remove old temporary files.",
                         "report": "A slow test machine",
                     },
@@ -254,6 +254,92 @@ class Agent2Tests(unittest.TestCase):
         self.assertEqual(messages[1]["jobId"], jobs[1]["id"])
         self.assertTrue(any(item["event"] == "Agent message" for item in history))
         self.assertTrue(any(item["event"] == "Outcome recorded" for item in history))
+
+    def test_a_blocked_uninstall_name_removes_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            apps = root / "Applications"
+            app = apps / "System.app"
+            app.mkdir(parents=True)
+            case = {
+                "id": 3,
+                "pendingTask": "resolve",
+                "action": "Uninstall system",
+                "actionDetail": "Remove it.",
+                "report": "Install Spotify",
+                "appRoots": [apps],
+                "trashRoot": root / "Trash",
+            }
+            with patch.dict(os.environ, {"SYSTEM_HELPER_REPAIR": "1"}):
+                result = resolve(case, client=None)
+            self.assertTrue(app.is_dir())
+            self.assertFalse(result["executed"])
+            self.assertIn("was not applied", result["result"])
+
+    def test_installs_only_the_approved_version_and_source(self):
+        installed = {
+            "ok": True,
+            "installed": True,
+            "version": "1.2.3",
+            "source": "Homebrew",
+            "availableVersion": "1.2.3",
+            "availableSource": "Homebrew",
+        }
+        missing = {
+            "ok": True,
+            "installed": False,
+            "version": "",
+            "source": "",
+            "availableVersion": "1.2.3",
+            "availableSource": "Homebrew",
+        }
+        other = {
+            "ok": True,
+            "installed": False,
+            "version": "",
+            "source": "",
+            "availableVersion": "9.0.0",
+            "availableSource": "Homebrew",
+        }
+        case = {
+            "id": 5,
+            "pendingTask": "resolve",
+            "action": "Install Spotify",
+            "report": "Uninstall VLC",
+            "programName": "Spotify",
+            "programVersion": "1.2.3",
+            "programSource": "Homebrew",
+        }
+        with patch.dict(os.environ, {"SYSTEM_HELPER_REPAIR": "1"}), patch("actions.install_package") as install, patch("actions.program_status", return_value=installed):
+            done = resolve(case, client=None)
+        install.assert_not_called()
+        self.assertTrue(done["executed"])
+        self.assertTrue(done["selfTest"]["ok"])
+        self.assertIn("already installed", done["result"])
+
+        calls = {"n": 0}
+
+        def statuses(_name, roots=None):
+            del roots
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return missing
+            return installed
+
+        with patch.dict(os.environ, {"SYSTEM_HELPER_REPAIR": "1"}), patch("actions.install_package", return_value={"ok": True, "verified": True, "message": "Installed Spotify with Homebrew.", "lines": ["Installed Spotify."]}) as install, patch("actions.program_status", side_effect=statuses):
+            applied = resolve(dict(case), client=None)
+        install.assert_called_once_with("Spotify")
+        self.assertTrue(applied["executed"])
+        self.assertTrue(applied["selfTest"]["ok"])
+
+        with patch.dict(os.environ, {"SYSTEM_HELPER_REPAIR": "1"}), patch("actions.install_package") as install, patch("actions.program_status", return_value=other):
+            refused = resolve(dict(case), client=None)
+        install.assert_not_called()
+        self.assertFalse(refused["executed"])
+        self.assertFalse(refused["selfTest"]["ok"])
+        self.assertIn("was not applied", refused["result"])
+        self.assertIn("cannot select", refused["result"])
+
 
 if __name__ == "__main__":
     unittest.main()

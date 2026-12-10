@@ -1,14 +1,14 @@
-"""Live lines for the window while a case is being worked on.
+"""Live lines for the one activity panel on macOS, Windows, and Linux.
 
-`lines` is what the window shows: the agent reading, thinking, planning, and
-applying. Each new line advances the generation so the panel updates while
-the model is still working. `terminal` keeps command transcripts for the
-process itself. Those transcripts are not the activity panel. A check such
-as uname or memory_pressure is not a live step.
+`lines` keeps the agent notes. `terminal` is the shell transcript: a `> `
+prompt, each command, and the output under it. The same prompt is used on
+every system. Each new line advances the generation so the poll can append
+while a command is still running.
 """
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 
@@ -17,6 +17,7 @@ _generation = 0
 _phase = "Thinking"
 _lines: list[str] = []
 _terminal: list[str] = []
+_case_id: int | None = None
 MAX_TERMINAL_LINES = 160
 MAX_LINE = 240
 
@@ -42,6 +43,13 @@ def console(agent: str, message: str) -> None:
     print(f"[System Helper] {agent}: {text}", file=sys.stderr, flush=True)
 
 
+def bind_case(case_id: int | None) -> None:
+    """The case the live panel is following, so Stop can address it."""
+    global _case_id
+    with _lock:
+        _case_id = case_id
+
+
 def reset(phase: str = "Exploring") -> None:
     """Start a new run so the window can tell it apart from the previous one."""
     global _generation, _phase
@@ -53,11 +61,12 @@ def reset(phase: str = "Exploring") -> None:
 
 
 def note(text: str, phase: str | None = None) -> None:
-    """Append one short line. A phase changes the status word in the window."""
+    """Append one short line. A phase changes the status word above the terminal."""
     global _generation, _phase
     line = " ".join(str(text).split())[:180]
     if not line:
         return
+    step = None
     with _lock:
         if phase:
             _phase = phase
@@ -67,13 +76,31 @@ def note(text: str, phase: str | None = None) -> None:
         if len(_lines) > 40:
             del _lines[:-40]
         _generation += 1
+        step = _shell_step(line)
+    if step:
+        _append(step)
+
+
+def _shell_step(text: str) -> str | None:
+    """A short agent step can be a prompt line. A machine-status sentence cannot."""
+    lowered = text.lower()
+    if any(word in lowered for word in ("memory pressure", "system details", "current system", "disk", "network")):
+        return None
+    if re.search(r"\bload\b", lowered):
+        return None
+    if " · " not in text and lowered != "stopping":
+        return None
+    shown = text.replace(" · ", " ")
+    if len(shown) > 120:
+        return None
+    return f"> {shown}"
 
 
 def command(text: str) -> None:
-    """Show the command that is about to run, the way a terminal would."""
+    """Show the command on its own prompt line. macOS, Windows, and Linux use `> `."""
     line = " ".join(str(text).split())[:MAX_LINE]
     if line:
-        _append(f"$ {line}")
+        _append(f"> {line}")
 
 
 def output(text: str) -> None:
@@ -101,4 +128,5 @@ def snapshot() -> dict:
             "phase": _phase,
             "lines": list(_lines),
             "terminal": list(_terminal),
+            "caseId": _case_id,
         }

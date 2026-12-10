@@ -11,11 +11,13 @@ import ipaddress
 import json
 import os
 import platform
+import plistlib
 import shutil
 import socket
 import subprocess
 import tempfile
 import threading
+import time
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
@@ -24,8 +26,18 @@ from urllib.parse import parse_qs, unquote, urlparse, urlunparse
 
 from activity import command as terminal_command
 from activity import note, output as terminal_output
+from runs import TaskStopped, attach, cancelled, detach, stop_process
 
 STREAM_LIMIT = 120
+PULSE_SECONDS = 2
+
+
+def _password_prompt(line: str) -> bool:
+    """A sudo or installer password line is not a place to type in the panel."""
+    text = " ".join(str(line).strip().lower().split())
+    if text.startswith("password:") or text.startswith("[sudo] password"):
+        return True
+    return "password for " in text and text.endswith(":")
 
 
 def run_command(cmd: list[str], timeout: int = 30, quiet: bool = False) -> dict[str, Any]:
@@ -42,14 +54,20 @@ def run_command(cmd: list[str], timeout: int = 30, quiet: bool = False) -> dict[
     err: list[str] = []
     streamed = [0]
     process = None
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "bufsize": 1,
+    }
+    # A new session on macOS and Linux, and a new group on Windows, so Stop
+    # can kill this command and the children it spawned without killing the API.
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
     try:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
+        process = subprocess.Popen(cmd, **popen_kwargs)
     except FileNotFoundError:
         payload = {"ok": False, "error": f"Command not found: {cmd[0]}" if cmd else "Command not found"}
         if not quiet:
@@ -66,6 +84,8 @@ def run_command(cmd: list[str], timeout: int = 30, quiet: bool = False) -> dict[
             for raw in iter(stream.readline, ""):
                 line = raw.rstrip("\r\n")
                 sink.append(line)
+                if _password_prompt(line):
+                    continue
                 if not quiet and streamed[0] < STREAM_LIMIT:
                     terminal_output(f"{prefix}{line}" if prefix else line)
                     streamed[0] += 1
@@ -78,24 +98,54 @@ def run_command(cmd: list[str], timeout: int = 30, quiet: bool = False) -> dict[
     ]
     for reader in readers:
         reader.start()
+    stop_pulse = threading.Event()
+
+    def pulse() -> None:
+        # An approval prompt can sit with no output. Keep publishing this command.
+        while not stop_pulse.wait(PULSE_SECONDS):
+            terminal_output(f"… {shown} is still running")
+
+    if not quiet:
+        threading.Thread(target=pulse, daemon=True).start()
+    stopped = False
+    returncode = 1
     try:
-        returncode = process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-        for reader in readers:
-            reader.join(timeout=2)
-        if not quiet:
-            terminal_output(f"Command timed out after {timeout}s")
-        return {"ok": False, "error": f"Command timed out after {timeout}s"}
+        attach(process)
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancelled():
+                stop_process(process)
+                stopped = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stop_process(process)
+                if not quiet:
+                    terminal_output(f"Command timed out after {timeout}s")
+                return {"ok": False, "error": f"Command timed out after {timeout}s"}
+            try:
+                returncode = process.wait(timeout=min(0.2, remaining))
+            except subprocess.TimeoutExpired:
+                if cancelled():
+                    stop_process(process)
+                    stopped = True
+                    break
+                continue
+            if cancelled():
+                stopped = True
+            break
+    except TaskStopped:
+        stopped = True
     except Exception as exc:  # noqa: BLE001
-        process.kill()
-        process.wait()
+        stop_process(process)
+        return {"ok": False, "error": str(exc)}
+    finally:
+        detach(process)
+        stop_pulse.set()
         for reader in readers:
             reader.join(timeout=2)
-        return {"ok": False, "error": str(exc)}
-    for reader in readers:
-        reader.join(timeout=2)
+    if stopped:
+        raise TaskStopped()
     payload = {
         "ok": returncode == 0,
         "returncode": returncode,
@@ -610,15 +660,663 @@ def web_browse(url: str, limit: int = 4000) -> dict[str, Any]:
     return {"ok": True, "url": safe, "text": page[: max(200, min(limit, 8000))]}
 
 
+def program_status(name: str = "", roots: Any = None) -> dict[str, Any]:
+    """Report one program: installed or not, its version, and its source.
+
+    When no install roots are given, also report the version and source this
+    computer's package manager can supply. Nothing is installed or removed.
+    """
+    target = " ".join(str(name or "").split()).strip()
+    if target.lower().endswith(".app"):
+        target = target[:-4].strip()
+    empty = {
+        "ok": False,
+        "name": target,
+        "installed": False,
+        "version": "",
+        "source": "",
+        "availableVersion": "",
+        "availableSource": "",
+    }
+    if not target:
+        empty["error"] = "A program name is required"
+        return empty
+    listed = _root_list(roots)
+    if listed is not None:
+        local = _local_program(target, listed)
+        remote: dict[str, Any] = {}
+    else:
+        local = _disk_program(target)
+        remote = _manager_program(target)
+    # A package-manager record does not make the program installed.
+    installed = bool(local.get("installed"))
+    if installed:
+        version = str(local.get("version") or remote.get("version") or "")
+        source = str(remote.get("source") or "") if remote.get("installed") and remote.get("source") else str(local.get("source") or "")
+    else:
+        version = ""
+        source = ""
+    return {
+        "ok": True,
+        "name": target,
+        "installed": installed,
+        "version": version,
+        "source": source,
+        "availableVersion": str(remote.get("availableVersion") or ""),
+        "availableSource": str(remote.get("availableSource") or ""),
+    }
+
+
+def read_kernel_config(folder: str = "") -> dict[str, Any]:
+    """Read this case's current.conf and backup.conf. Nothing is written."""
+    if not str(folder or "").strip():
+        return {"ok": False, "error": "No case kernel folder is available.", "current": "", "backup": ""}
+    path = Path(folder)
+    current = path / "current.conf"
+    backup = path / "backup.conf"
+    return {
+        "ok": True,
+        "tool": "read_kernel_config",
+        "current": _read_text(current),
+        "backup": _read_text(backup),
+        "currentExists": current.is_file(),
+        "backupExists": backup.is_file(),
+    }
+
+
+def case_kernel_dir(case: dict | None) -> Path | None:
+    """This case's kernel folder, without creating it."""
+    if not isinstance(case, dict):
+        return None
+    raw = case.get("repairRoot")
+    if not raw:
+        return None
+    root = Path(str(raw)).resolve()
+    label = str(case.get("id") or "draft")
+    if label.strip() in {"", ".", ".."} or "/" in label or "\\" in label:
+        label = "draft"
+    path = (root / "kernel" / label).resolve()
+    if path != root and root not in path.parents:
+        return None
+    return path
+
+
+def _read_text(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _root_list(roots: Any) -> list[Path] | None:
+    if roots is None:
+        return None
+    if isinstance(roots, (str, Path)):
+        return [Path(roots)]
+    if isinstance(roots, list):
+        return [Path(str(item)) for item in roots]
+    return None
+
+
+def _default_app_roots() -> list[Path]:
+    home = Path.home()
+    system = platform.system()
+    if system == "Darwin":
+        return [Path("/Applications"), home / "Applications", Path("/Applications/Utilities")]
+    if system == "Windows":
+        found = []
+        for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            raw = os.environ.get(key, "").strip()
+            if raw:
+                found.append(Path(raw))
+        return found
+    return [home / "Applications", home / ".local" / "bin", Path("/usr/bin")]
+
+
+def _local_program(name: str, roots: list[Path]) -> dict[str, Any]:
+    system = platform.system()
+    if system == "Darwin":
+        kind, source = "Darwin", "Applications"
+    elif system == "Windows":
+        kind, source = "Windows", "Programs"
+    else:
+        kind, source = "Linux", "Programs"
+    for root in roots:
+        found = iter_programs(root, name, kind)
+        if not found:
+            continue
+        program = found[0]
+        version = _plist_version(program) if kind == "Darwin" else ""
+        return {"installed": True, "version": version, "source": source}
+    return {"installed": False, "version": "", "source": ""}
+
+
+def _plist_version(app: Path) -> str:
+    plist = app / "Contents" / "Info.plist"
+    if not plist.is_file():
+        return ""
+    try:
+        with plist.open("rb") as handle:
+            data = plistlib.load(handle)
+    except (OSError, plistlib.InvalidFileException):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("CFBundleShortVersionString") or data.get("CFBundleVersion") or "").strip()
+
+
+def _disk_program(name: str) -> dict[str, Any]:
+    """The application on this computer. A package listing is not enough."""
+    system = platform.system()
+    if system == "Darwin":
+        return macos_application(name)
+    if system == "Windows":
+        return windows_application(name)
+    if system == "Linux":
+        return linux_application(name)
+    return {"installed": False, "version": "", "source": ""}
+
+
+def _name_key(name: str) -> str:
+    return "".join(char for char in name.casefold() if char.isalnum())
+
+
+def macos_app_roots() -> list[Path]:
+    """Folders that hold a macOS application. The Caskroom is not one of them."""
+    home = Path.home()
+    return [Path("/Applications"), home / "Applications", Path("/Applications/Utilities")]
+
+
+INSTALL_DEPTH = 4
+
+
+def name_contains(label: str, requested: str) -> bool:
+    """True when the folder name contains the requested program name.
+
+    Hyphens and spaces are the same, so creative-cloud contains Creative Cloud.
+    A vendor folder named only Adobe does not.
+    """
+    wanted = _name_key(requested)
+    found = _name_key(label)
+    return bool(wanted) and wanted in found
+
+
+def names_match(label: str, requested: str) -> bool:
+    left = _name_key(label)
+    right = _name_key(requested)
+    return bool(left) and left == right
+
+
+def walk_install_entries(root: Path, max_depth: int = INSTALL_DEPTH):
+    """Files and folders within max_depth of a root. A .app bundle is not entered."""
+    if not root.is_dir():
+        return
+    queue = [(root, 0)]
+    while queue:
+        current, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            children = sorted(current.iterdir(), key=lambda path: path.name.casefold())
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink():
+                continue
+            yield child, depth + 1
+            if child.is_dir() and not child.name.lower().endswith(".app") and depth + 1 < max_depth:
+                queue.append((child, depth + 1))
+
+
+def iter_programs(root: Path, name: str, system: str) -> list[Path]:
+    """Program files under one root whose name is the requested name. The first match is first."""
+    if not root.is_dir() or not _name_key(name):
+        return []
+    found: list[Path] = []
+    for path, _depth in walk_install_entries(root):
+        if _program_file(path, name, system):
+            found.append(path)
+            break
+    return found
+
+
+def product_folder(root: Path, program: Path, name: str) -> Path:
+    """The product folder below the root, or the program file when no folder name matches.
+
+    The highest folder whose name contains the requested name is the product.
+    A parent named only Adobe is left out.
+    """
+    try:
+        root_resolved = root.resolve()
+        current = program.resolve()
+    except OSError:
+        return program
+    if current == root_resolved or root_resolved not in current.parents:
+        return program
+    chosen = program
+    parent = current.parent
+    while parent != root_resolved and root_resolved in parent.parents:
+        if name_contains(parent.name, name):
+            chosen = parent
+        parent = parent.parent
+    return chosen
+
+
+def _program_file(path: Path, name: str, system: str) -> bool:
+    if path.is_symlink():
+        return False
+    if system == "Darwin":
+        return path.is_dir() and path.name.lower().endswith(".app") and names_match(path.name[:-4], name)
+    if system == "Windows":
+        return path.is_file() and path.suffix.casefold() in {".exe", ".bat", ".cmd", ".com"} and names_match(path.stem, name)
+    if not path.is_file():
+        return False
+    label = path.name
+    for suffix in (".AppImage", ".appimage"):
+        if label.endswith(suffix):
+            label = label[: -len(suffix)]
+            return names_match(label, name)
+    if path.suffix and path.suffix.casefold() not in {".bin", ".run"}:
+        return False
+    stem = path.stem if path.suffix else path.name
+    return names_match(stem, name)
+
+
+def macos_application(name: str) -> dict[str, Any]:
+    """The .app bundle, including one nested under a vendor folder. A Caskroom .pkg does not count."""
+    if not _name_key(name):
+        return {"installed": False, "version": "", "source": ""}
+    for root in macos_app_roots():
+        found = iter_programs(root, name, "Darwin")
+        if found:
+            return {"installed": True, "version": _plist_version(found[0]), "source": "Applications"}
+    return {"installed": False, "version": "", "source": ""}
+
+
+def windows_program_roots() -> list[Path]:
+    """Program Files, Program Files (x86), and the user Programs folder."""
+    roots: list[Path] = []
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        raw = os.environ.get(key, "").strip()
+        if raw and Path(raw).is_dir():
+            roots.append(Path(raw))
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        programs = Path(local) / "Programs"
+        if programs.is_dir() and programs not in roots:
+            roots.append(programs)
+    return roots
+
+
+def windows_program_state(token: str) -> str:
+    """'present', 'broken', 'absent', or 'unknown' when Program Files cannot be seen."""
+    roots = windows_program_roots()
+    if not roots:
+        return "unknown"
+    found_dir = False
+    for root in roots:
+        if iter_programs(root, token, "Windows"):
+            return "present"
+        for path, _depth in walk_install_entries(root):
+            if path.is_dir() and name_contains(path.name, token):
+                found_dir = True
+                break
+    return "broken" if found_dir else "absent"
+
+
+def windows_application(name: str) -> dict[str, Any]:
+    """Program files on disk, including a vendor folder. A package listing does not count."""
+    if windows_program_state(name) == "present":
+        return {"installed": True, "version": "", "source": "Programs"}
+    return {"installed": False, "version": "", "source": ""}
+
+
+def linux_bin_dirs() -> list[Path]:
+    return [Path("/usr/bin"), Path("/usr/local/bin"), Path("/bin"), Path.home() / ".local" / "bin"]
+
+
+def linux_install_roots() -> list[Path]:
+    """Bin directories, /opt, ~/Applications, and the user opt folders."""
+    home = Path.home()
+    roots = list(linux_bin_dirs())
+    for extra in (Path("/opt"), home / "Applications", home / ".local" / "opt"):
+        if extra not in roots:
+            roots.append(extra)
+    return roots
+
+
+def linux_application(name: str) -> dict[str, Any]:
+    """A program that can be launched, including one nested under /opt. A package name does not count."""
+    token = _program_token(name)
+    if not token and not _name_key(name):
+        return {"installed": False, "version": "", "source": ""}
+    for root in linux_install_roots():
+        if iter_programs(root, name, "Linux"):
+            return {"installed": True, "version": "", "source": "Programs"}
+    binary = Path("/snap/bin") / token
+    mount = Path("/snap") / token
+    if binary.exists():
+        return {"installed": True, "version": "", "source": "snap"}
+    if mount.is_dir():
+        try:
+            if any(mount.iterdir()):
+                return {"installed": True, "version": "", "source": "snap"}
+        except OSError:
+            pass
+    found = _flatpak_on_disk(name, token)
+    if found.get("installed"):
+        return found
+    return {"installed": False, "version": "", "source": ""}
+
+
+def _flatpak_on_disk(name: str, token: str) -> dict[str, Any]:
+    flatpak = shutil.which("flatpak")
+    if not flatpak:
+        return {"installed": False, "version": "", "source": ""}
+    listed = run_command([flatpak, "list", "--app", "--columns=application,name,version"], timeout=30, quiet=True)
+    app_id = ""
+    version = ""
+    needle = token.casefold()
+    for line in str(listed.get("stdout") or "").splitlines():
+        parts = line.split("\t")
+        if not parts or "." not in parts[0]:
+            continue
+        ident = parts[0].strip()
+        label = parts[1].strip() if len(parts) > 1 else ""
+        pieces = [part.casefold() for part in ident.split(".")]
+        if needle == label.casefold().replace(" ", "-") or needle in pieces or label.casefold() == name.casefold():
+            app_id = ident
+            version = parts[2].strip() if len(parts) > 2 else ""
+            break
+    if not app_id:
+        return {"installed": False, "version": "", "source": ""}
+    for command in (
+        [flatpak, "info", "--user", "--show-location", app_id],
+        [flatpak, "info", "--show-location", app_id],
+    ):
+        result = run_command(command, timeout=30, quiet=True)
+        lines = [line.strip() for line in str(result.get("stdout") or "").splitlines() if line.strip()]
+        if not lines:
+            continue
+        location = Path(lines[-1])
+        try:
+            has_files = location.is_dir() and any(location.iterdir())
+        except OSError:
+            has_files = False
+        if has_files:
+            return {"installed": True, "version": version, "source": "Flatpak"}
+    return {"installed": False, "version": "", "source": ""}
+
+
+def _manager_program(name: str) -> dict[str, Any]:
+    system = platform.system()
+    try:
+        if system == "Darwin":
+            return _brew_program(name)
+        if system == "Windows":
+            return _winget_program(name)
+        if system == "Linux":
+            return _linux_program(name)
+    except Exception:  # noqa: BLE001
+        return {}
+    return {}
+
+
+def _program_token(name: str) -> str:
+    words = []
+    for word in name.replace("_", " ").split():
+        piece = "".join(char for char in word if char.isalnum() or char in {".", "+", "-"})
+        if piece:
+            words.append(piece.lower())
+    return "-".join(words)
+
+
+def _brew_program(name: str) -> dict[str, Any]:
+    brew = shutil.which("brew")
+    token = _program_token(name)
+    if not brew or not token:
+        return {}
+    saved = {key: os.environ.get(key) for key in ("HOMEBREW_NO_AUTO_UPDATE", "HOMEBREW_NO_ENV_HINTS")}
+    os.environ["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+    os.environ["HOMEBREW_NO_ENV_HINTS"] = "1"
+    try:
+        cask = run_command([brew, "info", "--cask", "--json=v2", token], timeout=40, quiet=True)
+        parsed = _brew_cask(cask.get("stdout") or "")
+        if parsed:
+            return parsed
+        formula = run_command([brew, "info", "--json=v2", token], timeout=40, quiet=True)
+        return _brew_formula(formula.get("stdout") or "")
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _json_blob(text: str) -> dict[str, Any]:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end < start:
+        return {}
+    try:
+        parsed = json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _brew_cask(text: str) -> dict[str, Any]:
+    data = _json_blob(text)
+    casks = data.get("casks")
+    if not isinstance(casks, list) or not casks:
+        return {}
+    item = casks[0] if isinstance(casks[0], dict) else {}
+    version = str(item.get("version") or "").split(",")[0].strip()
+    installed = item.get("installed")
+    installed_version = str(installed or "").split(",")[0].strip() if installed else ""
+    return {
+        "installed": bool(installed_version),
+        "version": installed_version,
+        "source": "Homebrew" if installed_version else "",
+        "availableVersion": version,
+        "availableSource": "Homebrew" if version else "",
+    }
+
+
+def _brew_formula(text: str) -> dict[str, Any]:
+    data = _json_blob(text)
+    formulae = data.get("formulae")
+    if not isinstance(formulae, list) or not formulae:
+        return {}
+    item = formulae[0] if isinstance(formulae[0], dict) else {}
+    versions = item.get("versions") if isinstance(item.get("versions"), dict) else {}
+    version = str(versions.get("stable") or "").strip()
+    installed_rows = item.get("installed") if isinstance(item.get("installed"), list) else []
+    installed_version = ""
+    if installed_rows and isinstance(installed_rows[0], dict):
+        installed_version = str(installed_rows[0].get("version") or "").strip()
+    return {
+        "installed": bool(installed_version),
+        "version": installed_version,
+        "source": "Homebrew" if installed_version else "",
+        "availableVersion": version,
+        "availableSource": "Homebrew" if version else "",
+    }
+
+
+def _winget_program(name: str) -> dict[str, Any]:
+    winget = shutil.which("winget")
+    if not winget:
+        return {}
+    shown = run_command(
+        [winget, "show", "--name", name, "--accept-source-agreements", "--disable-interactivity"],
+        timeout=40,
+        quiet=True,
+    )
+    available = _labelled_version(shown.get("stdout") or "")
+    listed = run_command(
+        [winget, "list", "--name", name, "--accept-source-agreements", "--disable-interactivity"],
+        timeout=40,
+        quiet=True,
+    )
+    installed = name.casefold() in str(listed.get("stdout") or "").casefold()
+    installed_version = _labelled_version(listed.get("stdout") or "") if installed else ""
+    return {
+        "installed": installed,
+        "version": installed_version,
+        "source": "winget" if installed else "",
+        "availableVersion": available,
+        "availableSource": "winget" if available else "",
+    }
+
+
+def _labelled_version(text: str) -> str:
+    for line in text.splitlines():
+        if line.lower().startswith("version:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def _linux_program(name: str) -> dict[str, Any]:
+    token = _program_token(name)
+    flatpak = shutil.which("flatpak")
+    if flatpak:
+        listed = run_command([flatpak, "list", "--app", "--columns=application,name,version"], timeout=30, quiet=True)
+        for line in str(listed.get("stdout") or "").splitlines():
+            parts = line.split("\t")
+            label = parts[1].strip() if len(parts) > 1 else parts[0].strip()
+            if token and token in label.casefold().replace(" ", "-"):
+                version = parts[2].strip() if len(parts) > 2 else ""
+                return {
+                    "installed": True,
+                    "version": version,
+                    "source": "Flatpak",
+                    "availableVersion": version,
+                    "availableSource": "Flatpak",
+                }
+    apt = shutil.which("apt-cache")
+    if apt and token:
+        policy = run_command([apt, "policy", token], timeout=20, quiet=True)
+        candidate = ""
+        installed = ""
+        for line in str(policy.get("stdout") or "").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("Installed:"):
+                installed = stripped.split(":", 1)[1].strip()
+            elif stripped.startswith("Candidate:"):
+                candidate = stripped.split(":", 1)[1].strip()
+        if installed in {"", "(none)"}:
+            installed = ""
+        if candidate in {"", "(none)"}:
+            candidate = ""
+        if installed or candidate:
+            return {
+                "installed": bool(installed),
+                "version": installed,
+                "source": "apt" if installed else "",
+                "availableVersion": candidate,
+                "availableSource": "apt" if candidate else "",
+            }
+    return {}
+
+
+def is_clean_action(text: str) -> bool:
+    """True when the approved action itself is cleaning temporary files."""
+    lowered = str(text or "").lower()
+    return any(phrase in lowered for phrase in ("temporary file", "temp file", "clean temporary", "clean temp"))
+
+
+def is_restart_action(text: str) -> bool:
+    """True when the approved action is a service restart, not a reboot."""
+    lowered = str(text or "").lower()
+    if any(phrase in lowered for phrase in ("your mac", "the computer", "the machine", "the pc", "reboot")):
+        return False
+    return "restart" in lowered and any(word in lowered for word in ("service", "helper", "daemon"))
+
+
+def is_kernel_action(text: str) -> bool:
+    lowered = str(text or "").lower()
+    return any(word in lowered for word in ("kernel", "kext", "panic"))
+
+
+READ_TOOLS = (
+    "system_info",
+    "check_disk_space",
+    "check_network",
+    "list_processes",
+    "web_search",
+    "web_browse",
+    "program_status",
+    "read_kernel_config",
+)
+
+WRITE_TOOLS = (
+    "clean_temp_files",
+    "restart_service",
+    "clear_case_scratch",
+    "backup_kernel_config",
+    "write_kernel_config",
+    "restore_kernel_config",
+    "remove_kernel_backup",
+)
+
+
+def allowed_tool_names(agent: str, case: dict | None = None) -> list[str]:
+    """Tools one agent may be shown. Agent 1 and Agent 3 never see a write tool."""
+    names = list(READ_TOOLS)
+    if agent != "agent2":
+        return names
+    current = case or {}
+    task = str(current.get("pendingTask") or "resolve")
+    action = " ".join(str(current.get(key) or "") for key in ("action", "actionDetail"))
+    names.append("clear_case_scratch")
+    if is_clean_action(action):
+        names.append("clean_temp_files")
+    if is_restart_action(action):
+        names.append("restart_service")
+    if task == "restore":
+        names.append("restore_kernel_config")
+    elif task == "remove_backup":
+        names.append("remove_kernel_backup")
+    elif is_kernel_action(action):
+        names.extend(["backup_kernel_config", "write_kernel_config"])
+    return names
+
+
+def definitions_for(agent: str, case: dict | None = None) -> list[dict[str, Any]]:
+    """The single tool list for one agent. Denied tools are left out."""
+    return [tool_definition(name, TOOL_ACTIVITY.get(name, name)) for name in allowed_tool_names(agent, case)]
+
+
+def tool_refusal(agent: str, name: str, case: dict | None = None) -> str | None:
+    """Why this call must not run, or None when the agent may run it."""
+    if name in allowed_tool_names(agent, case):
+        return None
+    who = {"agent1": "Agent 1", "agent2": "Agent 2", "agent3": "Agent 3"}.get(agent, agent)
+    if name in WRITE_TOOLS:
+        return f"{who} cannot run {name}."
+    return f"{who} does not have a tool named {name}."
+
+
 TOOL_ACTIVITY = {
     "system_info": "reading system details",
     "check_disk_space": "checking disk space",
     "check_network": "checking the network",
     "list_processes": "looking at running programs",
-    "clean_temp_files": "cleaning temporary files",
-    "restart_service": "restarting a service",
     "web_search": "searching the web for this error",
     "web_browse": "reading a web page",
+    "program_status": "checking whether that program is installed",
+    "read_kernel_config": "reading the case kernel configuration",
+    "clean_temp_files": "cleaning temporary files",
+    "restart_service": "restarting a service",
+    "clear_case_scratch": "clearing the case scratch folder",
+    "backup_kernel_config": "copying the case kernel configuration",
+    "write_kernel_config": "writing the case kernel configuration",
+    "restore_kernel_config": "restoring the case kernel configuration",
+    "remove_kernel_backup": "removing the case kernel backup",
 }
 
 TOOL_REGISTRY: dict[str, Any] = {
@@ -630,10 +1328,13 @@ TOOL_REGISTRY: dict[str, Any] = {
     "restart_service": restart_service,
     "web_search": web_search,
     "web_browse": web_browse,
+    "program_status": program_status,
+    "read_kernel_config": read_kernel_config,
 }
 
 
-# Tools that change the computer. Agents 2 and 3 may call them when repairs are on.
+# Write tools that change the computer outside this case folder.
+# Agent 2 may run one only when that is the approved action and repairs are on.
 MUTATING_TOOLS = {"clean_temp_files", "restart_service"}
 
 TOOL_PARAMETERS: dict[str, dict[str, str]] = {
@@ -645,6 +1346,8 @@ TOOL_PARAMETERS: dict[str, dict[str, str]] = {
     "restart_service": {"service_name": "Service to restart"},
     "web_search": {"query": "Search words"},
     "web_browse": {"url": "http or https page"},
+    "program_status": {"name": "Program name"},
+    "read_kernel_config": {"folder": "This case's kernel folder"},
 }
 
 
@@ -693,6 +1396,8 @@ def execute_tool(name: str, arguments: dict[str, Any] | None = None, speaker: st
     try:
         fn = TOOL_REGISTRY[name]
         result = fn(**arguments)
+    except TaskStopped:
+        raise
     except TypeError as exc:
         result = {"ok": False, "error": f"Invalid arguments for {name}: {exc}"}
     except Exception as exc:  # noqa: BLE001

@@ -14,11 +14,13 @@ with the job and copied into history.
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 from dataclasses import dataclass
 
-from activity import note, reset
+from activity import bind_case, note, reset
 from ai_client import AIClient
 from agent_bus import deliver, list_messages, read_for
+from runs import TaskStopped, begin, cancelled, current as current_run, end, request_stop
 from store import (
     DATA_DIR,
     add_history,
@@ -27,6 +29,7 @@ from store import (
     create_job,
     get_case,
     case_context,
+    list_history,
     list_jobs,
     update_case,
 )
@@ -98,6 +101,10 @@ def blank_case(report: str) -> dict:
         "kernel": False,
         "actionExecuted": True,
         "pendingTask": "",
+        "programName": "",
+        "programVersion": "",
+        "programSource": "",
+        "programNames": [],
     }
 
 
@@ -167,6 +174,10 @@ class Session:
             "actionExecuted": bool(saved.get("actionExecuted", True)),
             "plan": saved.get("plan", ""),
             "fallbackPlan": saved.get("fallbackPlan", ""),
+            "programName": saved.get("programName", ""),
+            "programVersion": saved.get("programVersion", ""),
+            "programSource": saved.get("programSource", ""),
+            "programNames": list(saved.get("programNames") or []),
             "pendingTask": "",
             "repairRoot": str(DATA_DIR),
         }
@@ -207,7 +218,15 @@ class Session:
         self.case["history"] = context["history"]
         self.case["related"] = context["related"]
         self.case.setdefault("repairRoot", str(DATA_DIR))
+        run = current_run()
+        if run is not None:
+            run.agent = self.job["agent"]
+            run.task = self.job["task"]
+        if cancelled():
+            raise TaskStopped()
         result = agent_result_for(self.case, self.job, passed=passed, suitable=suitable)
+        if cancelled():
+            raise TaskStopped()
         deliver(self.connection, self.case_id, self.job_id, self.job, result)
         complete_job(self.connection, self.job_id, result)
         transition = apply(self.case, "agent_result", result)
@@ -315,6 +334,13 @@ def finish_investigation(case: dict, result: dict) -> Transition:
     case["action"] = result.get("action", "")
     case["actionDetail"] = result.get("actionDetail", "")
     case["advice"] = result.get("advice", "")
+    case["programName"] = str(result.get("programName") or "")
+    case["programVersion"] = str(result.get("programVersion") or "")
+    case["programSource"] = str(result.get("programSource") or "")
+    raw_names = result.get("programNames")
+    case["programNames"] = [
+        str(item).strip() for item in raw_names if str(item).strip()
+    ] if isinstance(raw_names, list) else []
     case["pendingTask"] = ""
     case["step"] = "review"
     case["status"] = "investigating"
@@ -326,6 +352,8 @@ def finish_resolve(case: dict, result: dict) -> Transition:
     case["actionExecuted"] = bool(result.get("executed"))
     case["plan"] = str(result.get("plan") or "")
     case["fallbackPlan"] = str(result.get("fallbackPlan") or "")
+    test = result.get("selfTest")
+    case["selfTest"] = test if isinstance(test, dict) else {}
     case["pendingTask"] = ""
     # Store tool results in evidence for history
     tool_results = result.get("tool_results", [])
@@ -333,6 +361,13 @@ def finish_resolve(case: dict, result: dict) -> Transition:
         case.setdefault("_tool_results", []).extend(tool_results)
     # Advice is a hardware step only on a mixed or hardware case. Manual notes
     # left beside a software install must not block the retest.
+    if "the install was not approved" in str(result.get("result") or "").lower():
+        case["actionExecuted"] = False
+        case["pendingTask"] = ""
+        case["step"] = "approval"
+        case["status"] = "investigating"
+        case["outcome"] = str(result.get("result") or "")
+        return Transition(case, None, [event("Action recorded", case["outcome"])])
     if str(case.get("advice") or "").strip() and case.get("classification") in {"mixed", "hardware"}:
         case["step"] = "waiting"
         case["status"] = "waiting"
@@ -365,7 +400,10 @@ def finish_test(case: dict, result: dict) -> Transition:
     passed = bool(result.get("passed"))
     unsuitable = bool(case.get("kernel")) and result.get("suitable") is False
     if passed and not unsuitable:
-        if case.get("action") and case.get("actionExecuted") is False:
+        from actions import action_kind
+
+        install_landed = action_kind(str(case.get("action") or "")) == "install"
+        if case.get("action") and case.get("actionExecuted") is False and not install_landed:
             return close_failing(case, "Still failing. The approved action did not run, so the problem was not repaired.")
         if case.get("kernel"):
             job = make_job("agent2", "remove_backup")
@@ -538,7 +576,8 @@ def open_report(connection, report: str) -> dict:
     note("Agent 1 · opening the case and reading the report", "Agent 1 · Investigating")
     session = Session(connection)
     session.open(report)
-    session.run_job()
+    with _running(session):
+        session.run_job()
     return snapshot(session)
 
 
@@ -546,22 +585,116 @@ def act(connection, case_id: int, body: dict) -> dict:
     session = Session.resume(connection, case_id)
     name = body.get("event")
     _begin_activity(name)
-    if name == "test":
-        passed = body.get("passed", True)
-        if not isinstance(passed, bool):
-            raise ValueError("passed must be true or false")
-        session.run_job(passed=passed)
-        settle(session, {"test"})
-    elif name == "correction":
-        session.apply_user("correction", {"text": body.get("text") or ""})
-        if session.job is not None and session.job["task"] == "investigate":
-            session.run_job()
-    elif name in {"accept", "approve", "decline", "hardware_done"}:
-        session.apply_user(name)
-        settle(session, {"test"})
-    else:
-        raise ValueError("event is not recognised")
+    with _running(session):
+        if name == "test":
+            passed = body.get("passed", True)
+            if not isinstance(passed, bool):
+                raise ValueError("passed must be true or false")
+            session.run_job(passed=passed)
+            settle(session, {"test"})
+        elif name == "correction":
+            session.apply_user("correction", {"text": body.get("text") or ""})
+            if session.job is not None and session.job["task"] == "investigate":
+                session.run_job()
+        elif name in {"accept", "approve", "decline", "hardware_done"}:
+            session.apply_user(name)
+            settle(session, {"test"})
+        else:
+            raise ValueError("event is not recognised")
     return snapshot(session)
+
+
+CLEAN_STOP = "Stopped. You stopped this task, so nothing further was changed."
+
+
+def stop_case(connection, case_id: int) -> dict:
+    """Stop the work on this case. A second call leaves the case as the first one did."""
+    if get_case(connection, case_id) is None:
+        raise ValueError("case not found")
+    run = request_stop(case_id)
+    if run is not None:
+        run.done.wait(timeout=30)
+    return snapshot(Session.resume(connection, case_id))
+
+
+@contextmanager
+def _running(session: Session):
+    job = session.job or {}
+    run = begin(session.case_id, str(job.get("agent") or ""), str(job.get("task") or ""))
+    bind_case(session.case_id)
+    try:
+        yield run
+        if run.cancel.is_set():
+            _finalize_stop(session, run)
+    except TaskStopped:
+        _finalize_stop(session, run)
+    finally:
+        bind_case(None)
+        end(session.case_id)
+        run.done.set()
+
+
+def _finalize_stop(session: Session, run) -> None:
+    with run.lock:
+        if run.settled:
+            return
+        run.settled = True
+    case = session.case
+    if session.job:
+        run.agent = run.agent or session.job.get("agent") or ""
+        run.task = run.task or session.job.get("task") or ""
+    if session.job_id is not None:
+        complete_job(session.connection, session.job_id, {"stopped": True, "executed": False})
+    session.job = None
+    session.job_id = None
+    case["pendingTask"] = ""
+    if run.task in {"investigate", "resolve", "restore", "remove_backup"}:
+        case["actionExecuted"] = False
+    case["outcome"] = _stop_outcome(case, run)
+    if not _approved_unfinished(case, run):
+        case["status"] = "stopped"
+        case["step"] = "closed"
+    elif case.get("step") in {"investigating", "resolving", "testing"}:
+        case["step"] = "review"
+    case["id"] = session.case_id
+    update_case(session.connection, session.case_id, case_payload(case))
+    detail = f"{run.agent} {run.task}".strip()
+    if not _task_stopped(session.connection, session.case_id):
+        add_history(session.connection, session.case_id, "Task stopped", detail)
+    note(case["outcome"], "Stopped")
+
+
+def _approved_unfinished(case: dict, run) -> bool:
+    if case.get("approval") != "approved":
+        return False
+    if run.task not in {"resolve", "restore", "remove_backup"}:
+        return False
+    return not run.applied
+
+
+def _stop_outcome(case: dict, run) -> str:
+    finished = " ".join(str(run.changed or "").split())
+    if finished:
+        return f"Stopped. {finished} {_stopped_work(run)}"
+    if run.task == "test" and str(case.get("action") or "").strip() and case.get("actionExecuted"):
+        return f"Stopped. {str(case.get('action')).strip()} had finished. The retest was stopped."
+    return CLEAN_STOP
+
+
+def _stopped_work(run) -> str:
+    if run.task == "test":
+        return "The retest was stopped."
+    if run.task == "investigate":
+        return "The investigation was stopped."
+    if run.task == "restore":
+        return "The restore was stopped."
+    if run.task == "remove_backup":
+        return "Removing the backup was stopped."
+    return "The rest of this task was stopped."
+
+
+def _task_stopped(connection, case_id: int) -> bool:
+    return any(item.get("event") == "Task stopped" for item in list_history(connection, case_id))
 
 
 def snapshot(session: Session) -> dict:
@@ -600,6 +733,10 @@ def case_payload(case: dict) -> dict:
         "actionExecuted": bool(case.get("actionExecuted", True)),
         "plan": case.get("plan", ""),
         "fallbackPlan": case.get("fallbackPlan", ""),
+        "programName": case.get("programName", ""),
+        "programVersion": case.get("programVersion", ""),
+        "programSource": case.get("programSource", ""),
+        "programNames": list(case.get("programNames") or []),
     }
 
 

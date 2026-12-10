@@ -1,8 +1,9 @@
 """Agent 1 talks with the user and investigates one computer problem.
 
-It reads the machine, asks the configured model to identify the error, and
-can search and open public web pages when the checks are not enough. It does
-not apply a repair or ask for an administrator password.
+It classifies the report first, then checks only what that class needs.
+An install or uninstall names the program, version, and source and then
+stops. A fault is explained by the model. Agent 1 does not install, remove,
+or ask for an administrator password.
 """
 
 from __future__ import annotations
@@ -10,32 +11,82 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import socket
 import time
 from pathlib import Path
 from typing import Any
 
 import windows_repairs
-from actions import install_action, uninstall_action
+from actions import BLOCKED_NAMES, VENDOR_NAMES, install_action, matching_products, uninstall_action
 from activity import console, model_where, note
+from runs import TaskStopped
 from ai_client import AIClient, ToolCall
 from tools import (
+    READ_TOOLS,
+    case_kernel_dir,
     check_disk_space,
+    definitions_for,
     execute_tool,
     list_processes,
     machine_label,
+    program_status,
+    read_kernel_config,
     run_command,
     system_info,
+    tool_refusal,
     web_search,
 )
 
-AGENT1_TOOLS = {
-    "system_info",
-    "check_disk_space",
-    "check_network",
-    "list_processes",
-    "web_search",
-    "web_browse",
+AGENT1_TOOLS = set(READ_TOOLS)
+
+_FAULT_WORDS = (
+    "crash",
+    "error",
+    "fail",
+    "broken",
+    "slow",
+    "freeze",
+    "frozen",
+    "panic",
+    "stopped",
+    "won't",
+    "wont",
+    "will not",
+    "cannot",
+    "can't",
+    "cant",
+    "problem",
+    "issue",
+    "bug",
+    "quit",
+    "not working",
+    "not opening",
+    "drops",
+    "missing",
+    "overheating",
+    "corrupt",
+    "stuck",
+    "hang",
+    "hung",
+    "unable",
+    "not supported",
+    "disconnect",
+)
+
+_GENERIC_NAMES = {
+    "a",
+    "an",
+    "app",
+    "application",
+    "computer",
+    "it",
+    "machine",
+    "my",
+    "program",
+    "system",
+    "the",
+    "this",
 }
 
 ADMINISTRATOR_PROMPTS = {
@@ -47,7 +98,7 @@ ADMINISTRATOR_PROMPTS = {
         "Windows shows a User Account Control prompt. Agent 1 does not raise that prompt."
     ),
     "Linux": (
-        "Linux asks through sudo or pkexec. Agent 1 does not run either command."
+        "Linux shows the polkit dialog. Agent 1 does not open that dialog."
     ),
 }
 
@@ -376,32 +427,327 @@ def decide(findings: dict, choice: str | None = None) -> dict[str, Any]:
 
 
 def investigate(case: dict, client: AIClient | None = None) -> dict[str, Any]:
-    """Ask the model to identify the error, searching the web if the checks are not enough."""
+    """Classify the report, then check only what that class needs."""
     report = str(case.get("report", "")).strip()
     correction = str(case.get("correction", "")).strip()
+    text = correction or report
     logs = relevant_logs(case)
-    console("Agent 1", f"step start case={case.get('id')} report={report[:300]!r} correction={correction[:300]!r} earlier_logs={len(logs)}")
+    route, subject = _route(text)
+    console(
+        "Agent 1",
+        f"step start case={case.get('id')} route={route} subject={subject!r} "
+        f"report={report[:300]!r} correction={correction[:300]!r} earlier_logs={len(logs)}",
+    )
     note("Agent 1 · reading your report", "Agent 1 · Investigating")
     if logs:
-        note("Agent 1 · reading previous logs and related cases")
-        console("Agent 1", f"step earlier logs {logs}")
-    note("Agent 1 · checking disk, memory, load, and network")
-    machine = check_machine()
-    console("Agent 1", f"step machine check issues={machine.get('issues')} summary={machine.get('summary')!r}")
-    note("Agent 1 · checking running programs and recent crashes")
-    software = check_software(report)
-    console("Agent 1", f"step software check issues={software.get('issues')} crashes={software.get('crashes')}")
-    note("Agent 1 · checking kernel panic reports")
-    kernel = check_kernel(report)
-    console("Agent 1", f"step kernel check relevant={kernel.get('relevant')} issues={kernel.get('issues')}")
-    checks = {"machine": machine, "software": software, "kernel": kernel}
+        note("Agent 1 · read earlier cases", "Agent 1 · Investigating")
+        console("Agent 1", f"step earlier logs count={len(logs)}")
+    if route == "install" and subject and not _blocked_name(subject):
+        findings = _install_proposal(subject)
+    elif route == "uninstall":
+        findings = (
+            _ask_for_program()
+            if not subject or _blocked_name(subject)
+            else _uninstall_proposal(subject, logs, text, case.get("appRoots"))
+        )
+    elif route == "fault" or _logs_are_major(logs):
+        findings = _fault_finding(case, report, correction, logs, client)
+    else:
+        findings = _ask_for_detail()
+    _attach_logs(findings, logs)
+    findings["summary"] = _this_case_only(findings.get("summary"))
+    findings["decision"] = decide(findings)
+    kernel = (findings.get("checks") or {}).get("kernel") or {}
+    findings["administrator"] = administrator_requirement(findings.get("action", ""), bool(kernel.get("relevant")))
+    console(
+        "Agent 1",
+        f"step done classification={findings.get('classification')!r} action={findings.get('action')!r} "
+        f"actionDetail={findings.get('actionDetail')!r} advice={findings.get('advice')!r} "
+        f"program={findings.get('programName')!r} version={findings.get('programVersion')!r} "
+        f"source={findings.get('programSource')!r} decision={findings.get('decision')}",
+    )
+    note("Agent 1 · findings are ready for your review", "Reviewing")
+    return findings
+
+
+def _route(text: str) -> tuple[str, str]:
+    """install, uninstall, fault, or unclear, plus the program name when there is one."""
+    installed = install_action(text)
+    if installed:
+        return "install", installed.split(" ", 1)[1]
+    removed = uninstall_action(text)
+    if removed:
+        return "uninstall", removed.split(" ", 1)[1]
+    lowered = text.lower()
+    if "uninstall" in lowered or "remove the program" in lowered or "remove the app" in lowered:
+        return "uninstall", ""
+    if _looks_like_fault(text):
+        return "fault", ""
+    return "unclear", ""
+
+
+def _looks_like_fault(text: str) -> bool:
+    lowered = text.lower()
+    return any(word in lowered for word in _FAULT_WORDS)
+
+
+def _logs_are_major(logs: list[str]) -> bool:
+    blob = " ".join(logs).lower()
+    return any(
+        phrase in blob
+        for phrase in (
+            "disk was full",
+            "disk is full",
+            "low disk",
+            "kernel panic",
+            "panic",
+            "memory pressure",
+            "data loss",
+            "data at risk",
+            "crash",
+            "critical",
+        )
+    )
+
+
+def _blocked_name(name: str) -> bool:
+    return name.strip().lower() in BLOCKED_NAMES or len(name.strip()) < 2
+
+
+def _blank(**fields: Any) -> dict[str, Any]:
+    findings: dict[str, Any] = {
+        "classification": "unknown",
+        "summary": "",
+        "evidence": [],
+        "action": "",
+        "actionDetail": "",
+        "advice": "",
+        "programName": "",
+        "programVersion": "",
+        "programSource": "",
+        "programNames": [],
+        "identified": False,
+        "searched": False,
+        "checks": {},
+    }
+    findings.update(fields)
+    return findings
+
+
+def _install_proposal(name: str) -> dict[str, Any]:
+    """Name the version and source. Agent 1 does not install."""
+    note(f"Agent 1 · checking {name}", "Agent 1 · Investigating")
+    status = program_status(name)
+    console("Agent 1", f"step program_status {status}")
+    version = str(status.get("availableVersion") or status.get("version") or "").strip()
+    source = str(status.get("availableSource") or status.get("source") or "").strip()
+    if version and source:
+        summary = f"I can install {name} {version} from {source}."
+        detail = f"This will install {name} {version} from {source}."
+    else:
+        summary = f"I cannot find a version of {name} or a source that can supply it on this computer."
+        detail = summary
+        version = ""
+        source = ""
+    return _blank(
+        classification="software",
+        summary=summary,
+        action=f"Install {name}",
+        actionDetail=detail,
+        advice="",
+        programName=name,
+        programVersion=version,
+        programSource=source,
+        identified=bool(version and source),
+    )
+
+
+def _uninstall_proposal(name: str, logs: list[str], report: str = "", roots: list | None = None) -> dict[str, Any]:
+    """Search the installed programs in code, then ask. Agent 1 does not remove them.
+
+    A vendor, the word "all", or more than one match is a search. A model
+    timeout cannot skip the search, because the model is not asked.
+    """
+    note(f"Agent 1 · checking installed apps matching {name}", "Agent 1 · Investigating")
+    products = matching_products(name, roots)
+    console("Agent 1", f"step matching products {products}")
+    asks_all = bool(re.search(r"\ball\b", report or "", re.IGNORECASE))
+    vendor = name.casefold() in VENDOR_NAMES
+    if len(products) > 1 or ((vendor or asks_all) and len(products) != 1):
+        return _suggest_removal(name, products)
+    if len(products) == 1:
+        return _one_removal(products[0], logs, roots)
+    status = program_status(name, roots=roots)
+    console("Agent 1", f"step program_status {status}")
+    if status.get("installed") and name.casefold() not in VENDOR_NAMES:
+        return _one_removal(name, logs, roots, status)
+    summary = f"No installed app matching {name} was found."
+    return _blank(classification="software", summary=summary, programName="", programNames=[], identified=False)
+
+
+def _suggest_removal(name: str, products: list[str]) -> dict[str, Any]:
+    """Name the real programs and wait. The vendor word is not the action."""
+    if not products:
+        summary = f"No installed app matching {name} was found."
+        return _blank(classification="software", summary=summary, programName="", programNames=[], identified=False)
+    if len(products) == 1:
+        return _one_removal(products[0], [])
+    listed = _join_names(products)
+    summary = f"I found these apps: {listed}. Should I remove these?"
+    return _blank(
+        classification="software",
+        summary=summary,
+        action=f"Remove {listed}",
+        actionDetail=summary,
+        advice="",
+        programName="",
+        programNames=list(products),
+        identified=True,
+    )
+
+
+def _one_removal(name: str, logs: list[str], roots: list | None = None, status: dict | None = None) -> dict[str, Any]:
+    """Name that one app and wait. Nothing is removed yet."""
+    found = status if status is not None else program_status(name, roots=roots)
+    version = str(found.get("version") or "").strip()
+    source = str(found.get("source") or "").strip()
+    impact = _removal_impact(name, logs)
+    summary = f"I can remove {name}{f' {version}' if version else ''}."
+    if impact:
+        summary = f"{impact} {summary}"
+    detail = f"This will remove {name}{f' {version}' if version else ''} from this computer."
+    return _blank(
+        classification="software",
+        summary=summary,
+        action=f"Uninstall {name}",
+        actionDetail=detail,
+        advice="",
+        programName=name,
+        programVersion=version,
+        programSource=source,
+        programNames=[name],
+        identified=True,
+    )
+
+
+def _join_names(names: list[str]) -> str:
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]}"
+    return ", ".join(names[:-1]) + ", and " + names[-1]
+
+
+def _removal_impact(name: str, logs: list[str]) -> str:
+    """A warning from this case. Another case's text stays out of the reply."""
+    own = [item for item in logs if not _other_case(item)]
+    related = [item for item in own if name.lower() in item.lower()]
+    blob = " ".join(related or own).lower()
+    if any(word in blob for word in ("depend", "required", "data", "major")):
+        return f"Removing {name} may have a major impact."
+    return ""
+
+
+def _ask_for_program() -> dict[str, Any]:
+    return _blank(
+        classification="unknown",
+        summary="Tell me the program name to remove. A name such as system or library is too broad, so nothing will be removed.",
+        identified=False,
+    )
+
+
+def _ask_for_detail() -> dict[str, Any]:
+    return _blank(
+        classification="unknown",
+        summary="Tell me more about the problem. I need a program name or what is going wrong before I can investigate.",
+        identified=False,
+    )
+
+
+def _fault_subject(text: str) -> str:
+    match = re.search(
+        r"^(.+?) (?:will not|won't|wont|cannot|can't|is not|isn't|does not|doesn't|crashed|crashes|is broken|stopped working)",
+        text.strip(),
+        re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    words = [word for word in match.group(1).split() if word.lower() not in _GENERIC_NAMES]
+    if not words:
+        return ""
+    return " ".join(words)[:80]
+
+
+def _needs_kernel(text: str) -> bool:
+    lowered = text.lower()
+    return any(word in lowered for word in ("kernel", "driver", "boot", "panic"))
+
+
+def _needs_software(text: str) -> bool:
+    return _asks_about_failure(text) or bool(_fault_subject(text))
+
+
+def _program_names_fault(text: str, status: dict[str, Any]) -> bool:
+    lowered = text.lower()
+    wants_it = any(word in lowered for word in ("not installed", "missing", "won't open", "wont open", "will not open", "not opening"))
+    return bool(wants_it and not status.get("installed"))
+
+
+def _checks_name_fault(checks: dict[str, Any]) -> bool:
+    for check in checks.values():
+        if isinstance(check, dict) and check.get("issues"):
+            return True
+    return False
+
+
+def _fault_finding(
+    case: dict,
+    report: str,
+    correction: str,
+    logs: list[str],
+    client: AIClient | None,
+) -> dict[str, Any]:
+    """Check the named thing first. Deeper checks run only when the fault is still unnamed."""
+    text = correction or report
+    subject = _fault_subject(text)
+    checks: dict[str, Any] = {}
+    named = False
+    if subject:
+        note(f"Agent 1 · checking {subject}", "Agent 1 · Investigating")
+        status = program_status(subject)
+        console("Agent 1", f"step program_status {status}")
+        issues = []
+        if _program_names_fault(text, status):
+            issues.append(f"{subject} is not installed.")
+            named = True
+        checks["program"] = {
+            "ok": bool(status.get("ok")),
+            "issues": issues,
+            "summary": f"{subject} is {'installed' if status.get('installed') else 'not installed'}.",
+        }
+    if not named and _logs_are_major(logs):
+        named = True
+        console("Agent 1", "step logs already name the fault")
+    if not named:
+        note("Agent 1 · checking disk, memory, load, and network")
+        checks["machine"] = check_machine()
+        console("Agent 1", f"step machine check issues={checks['machine'].get('issues')}")
+        if _needs_software(text):
+            note("Agent 1 · checking running programs and recent crashes")
+            checks["software"] = check_software(text)
+            console("Agent 1", f"step software check issues={checks['software'].get('issues')}")
+        if _needs_kernel(text):
+            note("Agent 1 · checking kernel panic reports")
+            checks["kernel"] = check_kernel(text)
+            console("Agent 1", f"step kernel check issues={checks['kernel'].get('issues')}")
+        named = _checks_name_fault(checks) or named
     model = client if client is not None else _model_client()
     if model is None:
         console("Agent 1", "step no model is configured")
-        findings = _unidentified(checks, "No AI model is configured, so the error was not identified. The checks below still ran.")
+        findings = _unidentified(checks, "No AI model is configured, so the error was not identified.")
     else:
         console("Agent 1", f"step calling model {model_where(model)}")
-        findings = _ask_model(model, report, correction, checks, logs=logs)
+        findings = _ask_model(model, report, correction, checks, logs=logs, case=case, allow_search=not named)
         console(
             "Agent 1",
             f"step model findings classification={findings.get('classification')!r} action={findings.get('action')!r} "
@@ -419,17 +765,10 @@ def investigate(case: dict, client: AIClient | None = None) -> dict[str, Any]:
             f"step aligned to the user's words action={findings.get('action')!r} "
             f"classification={findings.get('classification')!r} summary={findings.get('summary')!r}",
         )
-    _attach_logs(findings, logs)
     findings["checks"] = checks
-    findings["decision"] = decide(findings)
-    findings["administrator"] = administrator_requirement(findings.get("action", ""), kernel["relevant"])
-    console(
-        "Agent 1",
-        f"step done classification={findings.get('classification')!r} action={findings.get('action')!r} "
-        f"actionDetail={findings.get('actionDetail')!r} advice={findings.get('advice')!r} "
-        f"decision={findings.get('decision')}",
-    )
-    note("Agent 1 · findings are ready for your review", "Reviewing")
+    findings.setdefault("programName", subject)
+    findings.setdefault("programVersion", "")
+    findings.setdefault("programSource", "")
     return findings
 
 
@@ -510,25 +849,33 @@ def relevant_logs(case: dict) -> list[str]:
         if detail:
             lines.append(f"{event}: {detail[:240]}")
     for item in case.get("related") or []:
-        text = " ".join(str(item.get("summary") or item.get("outcome") or "").split())
+        text = _this_case_only(item.get("summary") or item.get("outcome") or "")
         if text:
             lines.append(f"Earlier case {item.get('id')}: {text[:240]}")
     return lines[:12]
 
 
+def _other_case(text: object) -> bool:
+    lowered = str(text or "").lower()
+    return "previous logs" in lowered or "earlier case" in lowered
+
+
+def _this_case_only(text: object) -> str:
+    """Drop another case's text. The reply describes this case only."""
+    cleaned = str(text or "")
+    lowered = cleaned.lower()
+    cut = len(cleaned)
+    for marker in ("previous logs", "earlier case"):
+        index = lowered.find(marker)
+        if index != -1:
+            cut = min(cut, index)
+    return " ".join(cleaned[:cut].split()).strip()
+
+
 def _attach_logs(findings: dict[str, Any], logs: list[str]) -> None:
+    """Keep the lines for the model. The summary shown to the user stays unchanged."""
     findings["logs"] = list(logs)
     findings["logsUsed"] = bool(logs)
-    if not logs:
-        return
-    summary = str(findings.get("summary") or "").strip()
-    note_text = logs[0]
-    if note_text in summary:
-        return
-    if summary:
-        findings["summary"] = f"{summary} Previous logs: {note_text}"
-    else:
-        findings["summary"] = f"Previous logs describe this problem. {note_text}"
 
 
 def _model_client() -> AIClient | None:
@@ -545,13 +892,15 @@ def _ask_model(
     correction: str,
     checks: dict[str, Any],
     logs: list[str] | None = None,
+    case: dict | None = None,
+    allow_search: bool = True,
 ) -> dict[str, Any]:
     found_logs = list(logs or [])
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _agent_prompt()},
         {"role": "user", "content": _user_prompt(report, correction, checks, found_logs)},
     ]
-    tools = _tool_definitions()
+    tools = _tool_definitions(case, allow_search=allow_search)
     parsed: dict[str, Any] = {}
     searched = False
     answered = False
@@ -564,7 +913,7 @@ def _ask_model(
                 names = ", ".join(call.name for call in response.tool_calls)
                 console("Agent 1", f"step model round {round_number} returned tool calls: {names}")
                 note("Agent 1 · planning the next check", "Agent 1 · Planning")
-                searched = searched or _run_tool_round(messages, response.text, response.tool_calls)
+                searched = searched or _run_tool_round(messages, response.text, response.tool_calls, case or {})
                 continue
             parsed = _parse_model_text(response.text)
             console(
@@ -579,7 +928,7 @@ def _ask_model(
             response = client.chat(messages, tools=None, temperature=0.2, max_tokens=900)
             parsed = _parse_model_text(response.text)
             console("Agent 1", f"step model text-only parse summary={parsed.get('summary')!r} action={parsed.get('action')!r}")
-        if not parsed.get("identified") and not searched and not found_logs:
+        if allow_search and not parsed.get("identified") and not searched and not found_logs:
             console("Agent 1", "step error still unidentified; searching the web and asking the model again")
             result = web_search(correction or report or "computer problem diagnosis")
             searched = True
@@ -605,6 +954,8 @@ def _ask_model(
             response = client.chat(messages, tools=None, temperature=0.2, max_tokens=800)
             parsed = _parse_model_text(response.text)
             console("Agent 1", f"step final JSON parse summary={parsed.get('summary')!r} action={parsed.get('action')!r}")
+    except TaskStopped:
+        raise
     except Exception as exc:  # noqa: BLE001
         console("Agent 1", f"step model call failed: {exc}")
         host = ""
@@ -620,13 +971,17 @@ def _ask_model(
     return _findings_from_model(parsed, checks, searched)
 
 
-def _run_tool_round(messages: list[dict[str, Any]], text: str, calls: list[ToolCall]) -> bool:
+def _run_tool_round(messages: list[dict[str, Any]], text: str, calls: list[ToolCall], case: dict) -> bool:
     searched = False
     tool_calls = []
     for index, call in enumerate(calls):
         console("Agent 1", f"step tool {call.name} args={call.arguments}")
-        if call.name not in AGENT1_TOOLS:
-            result = {"ok": False, "error": "Agent 1 can only inspect the computer or search the public web"}
+        refusal = tool_refusal("agent1", call.name, case)
+        if refusal:
+            result = {"ok": False, "error": refusal, "refused": True}
+        elif call.name == "read_kernel_config":
+            folder = case_kernel_dir(case)
+            result = read_kernel_config("" if folder is None else str(folder))
         else:
             result = execute_tool(call.name, call.arguments)
         console("Agent 1", f"step tool {call.name} result ok={result.get('ok')} error={result.get('error')!r}")
@@ -654,7 +1009,8 @@ def _agent_prompt() -> str:
         )
     return (
         "You are Agent 1 in System Helper. Talk to the user about a problem on their computer. "
-        "The machine, software, and kernel checks run first. Mention a check only when it found an issue. "
+        "You explain a fault. You do not decide which checks to run, and you do not install or remove anything. "
+        "Mention a check only when it found an issue. "
         "Read previous logs and related cases before anything else. "
         "If those logs and the checks do not identify the error, call "
         "web_search and, when a result is useful, web_browse. Do not change the computer. "
@@ -697,30 +1053,12 @@ def _user_prompt(report: str, correction: str, checks: dict[str, Any], logs: lis
     return "\n".join(lines)
 
 
-def _tool_definitions() -> list[dict[str, Any]]:
-    return [
-        _tool("system_info", "Read the operating system, memory, and disk", {}),
-        _tool("check_disk_space", "Read free disk space", {}),
-        _tool("check_network", "Check whether a public host answers", {"host": "Host to test, default 8.8.8.8"}),
-        _tool("list_processes", "List running processes", {"limit": "Maximum number of processes"}),
-        _tool("web_search", "Search the public web when the error is still unknown", {"query": "Search words"}),
-        _tool("web_browse", "Read one public web page", {"url": "http or https page"}),
-    ]
-
-
-def _tool(name: str, description: str, properties: dict[str, str]) -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": {key: {"type": "string", "description": text} for key, text in properties.items()},
-                "required": [],
-            },
-        },
-    }
+def _tool_definitions(case: dict | None = None, allow_search: bool = True) -> list[dict[str, Any]]:
+    """Read tools only. A named fault does not get the web tools."""
+    tools = definitions_for("agent1", case)
+    if allow_search:
+        return tools
+    return [item for item in tools if item["function"]["name"] not in {"web_search", "web_browse"}]
 
 
 def _parse_model_text(text: str) -> dict[str, Any]:
@@ -771,6 +1109,9 @@ def _findings_from_model(parsed: dict[str, Any], checks: dict[str, Any], searche
         "action": parsed["action"],
         "actionDetail": parsed["actionDetail"],
         "advice": parsed["advice"],
+        "programName": "",
+        "programVersion": "",
+        "programSource": "",
         "identified": bool(parsed["identified"]),
         "searched": searched,
     }
@@ -822,6 +1163,9 @@ def _unidentified(checks: dict[str, Any], summary: str) -> dict[str, Any]:
         "action": "",
         "actionDetail": "",
         "advice": "",
+        "programName": "",
+        "programVersion": "",
+        "programSource": "",
         "identified": False,
         "searched": False,
     }

@@ -17,10 +17,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from activity import snapshot as activity_snapshot
 from agent_bus import list_messages
 from ai_client import model_choices, select_model
-from orchestrator import act, open_report, snapshot, Session, use_ai
+from orchestrator import act, open_report, snapshot, stop_case, Session, use_ai
 from tools import execute_tool, list_available_tools
 
-READ_ONLY_TOOLS = {"system_info", "check_disk_space", "check_network", "list_processes", "web_search", "web_browse"}
+READ_ONLY_TOOLS = {
+    "system_info",
+    "check_disk_space",
+    "check_network",
+    "list_processes",
+    "web_search",
+    "web_browse",
+    "program_status",
+    "read_kernel_config",
+}
 
 
 def is_authorized(expected: str, supplied: str) -> bool:
@@ -100,6 +109,8 @@ def handle(connection, method: str, parts: list[str], query: dict, body: dict | 
         if not isinstance(report, str):
             raise ValueError("report is required")
         return 201, open_report(connection, report)
+    if len(parts) == 4 and parts[:2] == ["orchestrator", "cases"] and parts[3] == "stop" and method == "POST":
+        return 200, stop_case(connection, read_id(parts[2]))
     if len(parts) == 3 and parts[0] == "orchestrator" and parts[1] == "cases" and method == "GET":
         return 200, snapshot(Session.resume(connection, read_id(parts[2])))
     if len(parts) == 3 and parts[0] == "orchestrator" and parts[1] == "cases" and method == "POST":

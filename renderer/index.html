@@ -47,6 +47,7 @@
       <div id="loader" hidden>
         <p class="shimmer-row"><span class="live-dot"></span><span id="loader-label" class="shimmer" data-activity-label>Thinking</span></p>
         <div id="agent-terminal" class="agent-terminal" data-activity-term></div>
+        <button type="button" class="danger stop-task" data-stop="true" title="Cancel" aria-label="Terminate" disabled>Stop</button>
       </div>
       <main id="view"></main>
       <form id="composer">
@@ -70,6 +71,7 @@
       </form>
     </dialog>
 
+    <script src="activity_view.js"></script>
     <script src="renderer.js"></script>
   </body>
 </html>

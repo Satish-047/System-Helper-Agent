@@ -1,5 +1,6 @@
 """Approved uninstall and install actions. They use a temporary Applications folder."""
 
+import json
 import os
 import plistlib
 import tempfile
@@ -7,8 +8,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from actions import _package_name, install_package, perform_approved, set_appearance, uninstall_application
+from actions import (
+    _approval_argv,
+    _package_name,
+    install_approved,
+    install_package,
+    perform_approved,
+    same_version,
+    set_appearance,
+    uninstall_application,
+)
 from agent2 import resolve
+from tools import program_status
 
 
 def write_app(root: Path, name: str, identifier: str) -> Path:
@@ -91,13 +102,25 @@ class ActionTests(unittest.TestCase):
             calls.append((cmd, timeout))
             if cmd[1:3] == ["info", "--cask"]:
                 return {"ok": False, "stdout": "", "stderr": "Error: Cask 'firefox' is unavailable."}
+            if cmd[1:] == ["--prefix"]:
+                return {"ok": True, "stdout": str(prefix)}
             return {"ok": True, "stdout": ""}
 
-        with patch("actions.shutil.which", return_value="/usr/local/bin/brew"), patch("actions.run_command", side_effect=fake):
-            with patch.dict(os.environ, {"SYSTEM_HELPER_REPAIR": "1"}):
-                installed = install_package("firefox")
-        self.assertTrue(installed["ok"])
-        self.assertEqual(calls[-1], (["/usr/local/bin/brew", "install", "firefox"], 600))
+        with tempfile.TemporaryDirectory() as folder:
+            prefix = Path(folder)
+            (prefix / "bin").mkdir()
+            with patch("actions.shutil.which", return_value="/usr/local/bin/brew"), patch("actions.run_command", side_effect=fake):
+                with patch.dict(os.environ, {"SYSTEM_HELPER_REPAIR": "1"}):
+                    installed = install_package("firefox")
+        self.assertFalse(installed["ok"])
+        self.assertNotIn("already installed", installed["message"].lower())
+        self.assertIn("The package was downloaded and the application was not installed.", installed["message"])
+        install = next(item for item in calls if item[1] == 600)
+        text = " ".join(install[0])
+        self.assertEqual(install[0][0], "osascript")
+        self.assertIn("with administrator privileges", text)
+        self.assertIn("SUDO_ASKPASS", text)
+        self.assertIn("/usr/local/bin/brew install firefox", text)
 
     def test_microsoft_powerpoint_uses_the_cask_name_not_the_vendor(self):
         self.assertEqual(_package_name("Install microsoft powerpoint"), "microsoft-powerpoint")
@@ -111,17 +134,27 @@ class ActionTests(unittest.TestCase):
             return {"ok": True, "stdout": "microsoft-powerpoint was installed"}
 
         with tempfile.TemporaryDirectory() as folder:
+            apps = Path(folder) / "Applications"
+            apps.mkdir()
             with patch("actions.shutil.which", return_value="/opt/homebrew/bin/brew"), patch(
-                "actions._caskroom_root", return_value=Path(folder)
-            ), patch("actions.run_command", side_effect=fake):
+                "actions._caskroom_root", return_value=Path(folder) / "Caskroom"
+            ), patch("actions.run_command", side_effect=fake), patch("tools.macos_app_roots", return_value=[apps]):
                 result = install_package("microsoft powerpoint")
-        self.assertTrue(result["ok"])
+        self.assertFalse(result["ok"])
+        self.assertNotIn("already installed", result["message"].lower())
+        self.assertIn("The package was downloaded and the application was not installed.", result["message"])
         self.assertEqual(calls[0][1:4], ["info", "--cask", "microsoft-powerpoint"])
-        self.assertEqual(calls[1], ["/opt/homebrew/bin/brew", "install", "--cask", "microsoft-powerpoint"])
+        text = " ".join(calls[1])
+        self.assertEqual(calls[1][0], "osascript")
+        self.assertIn("with administrator privileges", text)
+        self.assertIn("SUDO_ASKPASS", text)
+        self.assertIn("/opt/homebrew/bin/brew install --cask microsoft-powerpoint", text)
 
     def test_a_broken_cask_app_is_reinstalled(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
+            apps = root / "Applications"
+            apps.mkdir()
             version = root / "spotify" / "1.3.11.2657"
             version.mkdir(parents=True)
             link = version / "Spotify.app"
@@ -132,14 +165,17 @@ class ActionTests(unittest.TestCase):
                 calls.append(cmd)
                 if "info" in cmd:
                     return {"ok": True, "stdout": "==> spotify (Spotify)\n", "stderr": ""}
-                link.unlink()
-                link.mkdir()
+                (apps / "Spotify.app").mkdir()
                 return {"ok": True, "stdout": "spotify was installed", "stderr": ""}
 
-            with patch("actions.shutil.which", return_value="/opt/homebrew/bin/brew"), patch("actions._caskroom_root", return_value=root), patch("actions.run_command", side_effect=fake):
+            with patch("actions.shutil.which", return_value="/opt/homebrew/bin/brew"), patch("actions._caskroom_root", return_value=root), patch("actions.run_command", side_effect=fake), patch("tools.macos_app_roots", return_value=[apps]):
                 result = install_package("Spotify")
         self.assertTrue(result["ok"])
-        self.assertEqual(calls[1], ["/opt/homebrew/bin/brew", "reinstall", "--cask", "spotify"])
+        self.assertTrue(result["verified"])
+        text = " ".join(calls[1])
+        self.assertEqual(calls[1][0], "osascript")
+        self.assertIn("with administrator privileges", text)
+        self.assertIn("/opt/homebrew/bin/brew reinstall --cask spotify", text)
 
     def test_resolve_uninstalls_when_repairs_are_enabled(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -446,18 +482,34 @@ class ActionTests(unittest.TestCase):
                 self.assertNotIn("brew", " ".join(str(part) for part in cmd))
 
     def test_windows_install_uses_winget_not_homebrew(self):
-        with patch("actions.platform.system", return_value="Windows"), patch(
-            "actions.shutil.which", side_effect=lambda name: "/winget" if name == "winget" else None
-        ), patch("actions.run_command", return_value={"ok": True, "stdout": ""}) as run, patch.dict(
-            os.environ, {"ProgramFiles": "", "ProgramFiles(x86)": "", "LOCALAPPDATA": ""}
-        ):
-            result = install_package("Spotify")
+        with tempfile.TemporaryDirectory() as folder:
+            programs = Path(folder)
+
+            def run(cmd, timeout=30, quiet=False):
+                if "install" in " ".join(str(part) for part in cmd):
+                    app = programs / "Spotify"
+                    app.mkdir(exist_ok=True)
+                    (app / "Spotify.exe").write_text("bin", encoding="utf-8")
+                return {"ok": True, "stdout": ""}
+
+            with patch("actions.platform.system", return_value="Windows"), patch(
+                "actions.shutil.which", side_effect=lambda name: "/winget" if name == "winget" else None
+            ), patch("actions.run_command", side_effect=run) as recorded, patch.dict(
+                os.environ, {"ProgramFiles": str(programs), "ProgramFiles(x86)": "", "LOCALAPPDATA": ""}
+            ):
+                result = install_package("Spotify")
+                self.assertTrue((programs / "Spotify" / "Spotify.exe").is_file())
         self.assertTrue(result["ok"])
-        command = run.call_args.args[0]
-        self.assertIn("winget", command[0])
-        self.assertIn("install", command)
-        self.assertNotIn("brew", " ".join(command))
-        for call in run.call_args_list:
+        command = next(call.args[0] for call in recorded.call_args_list if "install" in " ".join(call.args[0]))
+        text = " ".join(command)
+        self.assertEqual(command[0], "powershell")
+        self.assertIn("-Verb RunAs", text)
+        self.assertIn("winget", text)
+        self.assertIn("install", text)
+        self.assertNotIn("--silent", text)
+        self.assertNotIn("--disable-interactivity", text)
+        self.assertNotIn("brew", text)
+        for call in recorded.call_args_list:
             self.assertNotIn("brew", " ".join(str(part) for part in call.args[0]))
 
     def test_windows_reinstalls_when_the_program_files_are_gone(self):
@@ -481,10 +533,12 @@ class ActionTests(unittest.TestCase):
                 result = install_package("Spotify")
         self.assertTrue(result["ok"])
         self.assertTrue(result["verified"])
-        install = next(cmd for cmd in calls if "install" in cmd)
-        self.assertIn("--force", install)
-        self.assertIn("--name", install)
-        self.assertIn("Spotify", install)
+        install = next(cmd for cmd in calls if "install" in " ".join(cmd))
+        text = " ".join(install)
+        self.assertIn("-Verb RunAs", text)
+        self.assertIn("--force", text)
+        self.assertIn("--name", text)
+        self.assertIn("Spotify", text)
         for cmd in calls:
             self.assertNotIn("brew", " ".join(cmd))
 
@@ -507,10 +561,13 @@ class ActionTests(unittest.TestCase):
                 result = install_package("Spotify")
         self.assertFalse(result["ok"])
         self.assertFalse(result["verified"])
-        self.assertIn("without its program files", result["message"])
-        install = next(cmd for cmd in calls if "install" in cmd)
-        self.assertIn("--force", install)
-        self.assertNotIn("brew", " ".join(install))
+        self.assertNotIn("already installed", result["message"].lower())
+        self.assertIn("The package was downloaded and the application was not installed.", result["message"])
+        install = next(cmd for cmd in calls if "install" in " ".join(cmd) and "list" not in cmd)
+        text = " ".join(install)
+        self.assertIn("-Verb RunAs", text)
+        self.assertIn("--force", text)
+        self.assertNotIn("brew", text)
 
     def test_linux_install_uses_flatpak_not_homebrew(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -592,7 +649,8 @@ class ActionTests(unittest.TestCase):
             result = install_package("Spotify")
         self.assertFalse(result["ok"])
         self.assertFalse(result["verified"])
-        self.assertIn("without its application", result["message"])
+        self.assertNotIn("already installed", result["message"].lower())
+        self.assertIn("The package was downloaded and the application was not installed.", result["message"])
         self.assertIn("--reinstall", next(cmd for cmd in calls if "install" in cmd))
 
     def test_linux_reinstalls_a_snap_whose_command_is_gone(self):
@@ -634,7 +692,9 @@ class ActionTests(unittest.TestCase):
         self.assertTrue(result["verified"])
         self.assertIn("remove", next(cmd for cmd in calls if "remove" in cmd))
         install = next(cmd for cmd in calls if "install" in cmd)
-        self.assertEqual(install[:4], ["sudo", "-n", "/usr/bin/snap", "install"])
+        self.assertEqual(install[:3], ["pkexec", "/usr/bin/snap", "install"])
+        self.assertNotIn("sudo", install)
+        self.assertNotIn("-n", install)
         self.assertIn("spotify", install)
         for cmd in calls:
             self.assertNotIn("brew", " ".join(str(part) for part in cmd))
@@ -674,11 +734,237 @@ class ActionTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["verified"])
         install = next(cmd for cmd in calls if "install" in cmd)
-        self.assertEqual(install[:5], ["sudo", "-n", "apt-get", "install", "-y"])
+        self.assertEqual(install[:4], ["pkexec", "apt-get", "install", "-y"])
+        self.assertNotIn("sudo", install)
+        self.assertNotIn("-n", install)
         self.assertIn("--reinstall", install)
         self.assertIn("spotify", install)
         for cmd in calls:
             self.assertNotIn("brew", " ".join(str(part) for part in cmd))
+
+    def test_a_caskroom_installer_package_is_not_an_installed_application(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            apps = root / "Applications"
+            apps.mkdir()
+            cask = root / "Caskroom"
+            version = cask / "microsoft-powerpoint" / "16.115.26112915"
+            version.mkdir(parents=True)
+            (version / "Microsoft_PowerPoint_16.115.26112915_Installer.pkg").write_text("pkg", encoding="utf-8")
+            calls = []
+
+            def run(cmd, timeout=30, quiet=False):
+                calls.append(list(cmd))
+                if "--json=v2" in cmd and "--cask" in cmd:
+                    payload = {"casks": [{"version": "16.115.26112915", "installed": "16.115.26112915"}]}
+                    return {"ok": True, "stdout": json.dumps(payload), "stderr": ""}
+                if "info" in cmd and "--cask" in cmd:
+                    return {"ok": True, "stdout": "==> microsoft-powerpoint (Microsoft PowerPoint)\n", "stderr": ""}
+                if "cancelled" in getattr(run, "mode", ""):
+                    return {"ok": False, "stdout": "", "stderr": "User cancelled the authorization."}
+                return {"ok": True, "stdout": "downloaded", "stderr": ""}
+
+            brew = "/opt/homebrew/bin/brew"
+            with patch("tools.macos_app_roots", return_value=[apps]), patch("tools.shutil.which", return_value=brew), patch(
+                "actions.shutil.which", return_value=brew
+            ), patch("tools.run_command", side_effect=run), patch("actions.run_command", side_effect=run), patch(
+                "actions._caskroom_root", return_value=cask
+            ):
+                status = program_status("Microsoft PowerPoint")
+                result = install_approved("Microsoft PowerPoint", "16.115.26112915", "Homebrew")
+                run.mode = "cancelled"
+                declined = install_package("Microsoft PowerPoint")
+                self.assertFalse((apps / "Microsoft PowerPoint.app").exists())
+        self.assertFalse(status["installed"])
+        self.assertEqual(status["version"], "")
+        self.assertEqual(status["availableVersion"], "16.115.26112915")
+        self.assertEqual(status["availableSource"], "Homebrew")
+        self.assertFalse(result["ok"])
+        self.assertNotIn("already installed", result["message"].lower())
+        self.assertIn("was not applied", result["message"])
+        self.assertIn("The package was downloaded and the application was not installed.", result["message"])
+        install = next(cmd for cmd in calls if "reinstall" in " ".join(cmd))
+        text = " ".join(install)
+        self.assertEqual(install[0], "osascript")
+        self.assertIn("with administrator privileges", text)
+        self.assertIn("SUDO_ASKPASS", text)
+        self.assertIn("reinstall --cask microsoft-powerpoint", text)
+        self.assertIn("The install was not approved.", declined["message"])
+        self.assertNotIn("already installed", declined["message"].lower())
+
+    def test_a_windows_listing_without_program_files_runs_the_installer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            programs = Path(folder)
+            calls = []
+
+            def which(name):
+                return "/winget" if name == "winget" else None
+
+            def run(cmd, timeout=30, quiet=False):
+                calls.append(list(cmd))
+                if "list" in cmd or "show" in cmd:
+                    return {"ok": True, "stdout": "Name Id Version\nSpotify Spotify.Spotify 1.2.3\nVersion: 1.2.3\n", "stderr": ""}
+                if getattr(run, "mode", "") == "declined":
+                    return {"ok": False, "stdout": "", "stderr": "The user dismissed User Account Control."}
+                return {"ok": True, "stdout": "downloaded", "stderr": ""}
+
+            with patch("tools.platform.system", return_value="Windows"), patch("actions.platform.system", return_value="Windows"), patch(
+                "tools.shutil.which", side_effect=which
+            ), patch("actions.shutil.which", side_effect=which), patch("tools.run_command", side_effect=run), patch(
+                "actions.run_command", side_effect=run
+            ), patch.dict(os.environ, {"ProgramFiles": str(programs), "ProgramFiles(x86)": "", "LOCALAPPDATA": ""}):
+                status = program_status("Spotify")
+                result = install_package("Spotify")
+                run.mode = "declined"
+                declined = install_package("Spotify")
+                self.assertFalse((programs / "Spotify").exists())
+        self.assertFalse(status["installed"])
+        self.assertFalse(result["ok"])
+        self.assertNotIn("already installed", result["message"].lower())
+        self.assertIn("The package was downloaded and the application was not installed.", result["message"])
+        install = next(cmd for cmd in calls if "install" in " ".join(cmd) and "list" not in cmd)
+        text = " ".join(install)
+        self.assertIn("-Verb RunAs", text)
+        self.assertIn("--force", text)
+        self.assertNotIn("--silent", text)
+        self.assertNotIn("--disable-interactivity", text)
+        self.assertNotIn("brew", text)
+        self.assertIn("The install was not approved.", declined["message"])
+
+    def test_a_linux_package_record_without_the_program_runs_the_installer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bins = Path(folder)
+            calls = []
+
+            def which(name):
+                if name in {"apt-get", "dpkg", "apt-cache", "sudo"}:
+                    return "/usr/bin/" + name
+                return None
+
+            def run(cmd, timeout=30, quiet=False):
+                calls.append(list(cmd))
+                if list(cmd[:3]) == ["sudo", "-n", "true"]:
+                    return {"ok": False, "stdout": "", "stderr": "sudo: a password is required"}
+                if Path(str(cmd[0])).name == "dpkg":
+                    return {"ok": True, "stdout": "Status: install ok installed\n", "stderr": ""}
+                if Path(str(cmd[0])).name == "apt-cache":
+                    return {"ok": True, "stdout": "Installed: 1.2.3\nCandidate: 1.2.3\n", "stderr": ""}
+                if getattr(run, "mode", "") == "declined":
+                    return {"ok": False, "stdout": "", "stderr": "polkit: authorization dismissed"}
+                return {"ok": True, "stdout": "downloaded", "stderr": ""}
+
+            with patch("tools.platform.system", return_value="Linux"), patch("actions.platform.system", return_value="Linux"), patch(
+                "tools.shutil.which", side_effect=which
+            ), patch("actions.shutil.which", side_effect=which), patch("tools.linux_bin_dirs", return_value=[bins]), patch(
+                "actions._bin_dirs", return_value=[bins]
+            ), patch("tools.run_command", side_effect=run), patch("actions.run_command", side_effect=run):
+                status = program_status("Spotify")
+                result = install_package("Spotify")
+                run.mode = "declined"
+                declined = install_package("Spotify")
+                self.assertFalse((bins / "spotify").exists())
+        self.assertFalse(status["installed"])
+        self.assertFalse(result["ok"])
+        self.assertNotIn("already installed", result["message"].lower())
+        self.assertIn("The package was downloaded and the application was not installed.", result["message"])
+        install = next(cmd for cmd in calls if "apt-get" in cmd and "install" in cmd)
+        self.assertEqual(install[:4], ["pkexec", "apt-get", "install", "-y"])
+        self.assertNotIn("sudo", install)
+        self.assertNotIn("-n", install)
+        self.assertIn("spotify", install)
+        self.assertFalse(any(cmd[:3] == ["sudo", "-n", "true"] for cmd in calls))
+        self.assertIn("The install was not approved.", declined["message"])
+
+    def test_same_release_compares_version_segments(self):
+        self.assertTrue(same_version("16.115", "16.115.26112915"))
+        self.assertTrue(same_version("16.115.26112915", "16.115"))
+        self.assertFalse(same_version("1.2.3", "9.9.9"))
+        self.assertFalse(same_version("16.114", "16.115"))
+        self.assertFalse(same_version("1.2.3", "1.2.30"))
+        self.assertFalse(same_version("", "16.115"))
+
+    def test_a_present_release_is_verified_on_mac_windows_and_linux(self):
+        present = {
+            "macOS": {
+                "installed": True,
+                "version": "16.115",
+                "source": "Applications",
+                "availableVersion": "16.115.26112915",
+                "availableSource": "Homebrew",
+                "approvedSource": "Homebrew",
+            },
+            "Windows": {
+                "installed": True,
+                "version": "",
+                "source": "Programs",
+                "availableVersion": "16.115.26112915",
+                "availableSource": "winget",
+                "approvedSource": "winget",
+            },
+            "Linux": {
+                "installed": True,
+                "version": "",
+                "source": "Programs",
+                "availableVersion": "16.115.26112915",
+                "availableSource": "apt",
+                "approvedSource": "apt",
+            },
+        }
+        for system, status in present.items():
+            approved = status["approvedSource"]
+            with self.subTest(system=system), patch("actions.program_status", return_value={"ok": True, **status}), patch(
+                "actions.install_package"
+            ) as install, patch.dict(os.environ, {"SYSTEM_HELPER_REPAIR": "1"}):
+                recorded = install_approved("Microsoft PowerPoint", "16.115.26112915", approved)
+                case = {
+                    "pendingTask": "resolve",
+                    "action": "Install Microsoft PowerPoint",
+                    "programName": "Microsoft PowerPoint",
+                    "programVersion": "16.115.26112915",
+                    "programSource": approved,
+                }
+                done = resolve(case, client=None)
+            install.assert_not_called()
+            self.assertTrue(recorded["verified"])
+            self.assertNotIn("not version", recorded["message"])
+            self.assertTrue(done["selfTest"]["ok"])
+            self.assertTrue(done["executed"])
+
+        other = {
+            "ok": True,
+            "installed": True,
+            "version": "16.114",
+            "source": "Applications",
+            "availableVersion": "16.115.26112915",
+            "availableSource": "Homebrew",
+        }
+        with patch("actions.program_status", return_value=other), patch(
+            "actions.install_package", return_value={"ok": True, "message": "Installed Microsoft PowerPoint.", "lines": []}
+        ):
+            refused = install_approved("Microsoft PowerPoint", "16.115.26112915", "Homebrew")
+        self.assertFalse(refused["verified"])
+        self.assertIn("not version", refused["message"])
+
+    def test_one_approval_dialog_covers_mac_windows_and_linux(self):
+        install = ["install", "--name", "Microsoft PowerPoint"]
+        with patch("actions.platform.system", return_value="Darwin"):
+            mac = " ".join(_approval_argv(["/opt/homebrew/bin/brew", "install", "--cask", "microsoft-powerpoint"]))
+        with patch("actions.platform.system", return_value="Windows"):
+            windows = " ".join(_approval_argv(["winget", *install]))
+        with patch("actions.platform.system", return_value="Linux"):
+            linux = _approval_argv(["apt-get", "install", "-y", "microsoft-powerpoint"])
+        self.assertIn("osascript", mac)
+        self.assertIn("with administrator privileges", mac)
+        self.assertIn("SUDO_ASKPASS", mac)
+        self.assertIn("brew install --cask microsoft-powerpoint", mac)
+        self.assertNotIn("Password:", mac)
+        self.assertIn("-Verb RunAs", windows)
+        self.assertIn("winget", windows)
+        self.assertNotIn("brew", windows.lower())
+        self.assertNotIn("Password:", windows)
+        self.assertEqual(linux[:2], ["pkexec", "apt-get"])
+        self.assertNotIn("sudo", linux)
+        self.assertNotIn("-n", linux)
 
     def test_windows_dark_mode_uses_the_registry_not_macos_scripts(self):
         with patch("actions.platform.system", return_value="Windows"), patch("actions.run_command", return_value={"ok": True}) as run:

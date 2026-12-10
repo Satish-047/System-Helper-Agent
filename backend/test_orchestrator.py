@@ -43,6 +43,7 @@ def scripted_agent2(case: dict) -> dict:
         "result": "Test action applied.",
         "tool_results": [],
         "fallback": True,
+        "selfTest": {"ok": True, "area": "software", "detail": "Test action applied."},
     }
 
 
@@ -96,6 +97,27 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(declined.case["step"], "closed")
         self.assertIsNone(declined.job)
 
+    def test_a_cancelled_install_does_not_start_agent3(self):
+        def declined(case):
+            del case
+            return {
+                "recorded": True,
+                "executed": False,
+                "kernel": False,
+                "result": "microsoft-powerpoint was not installed. The install was not approved.",
+                "tool_results": [],
+                "fallback": True,
+                "selfTest": {"ok": False, "area": "install", "detail": "The install was not approved."},
+            }
+
+        approved = apply(self.at_approval(SOFTWARE).case, "approve")
+        with patch("orchestrator.agent2", declined):
+            stopped = run_pending(approved.case, approved.job)
+        self.assertIsNone(stopped.job)
+        self.assertNotEqual(stopped.case["step"], "testing")
+        self.assertFalse(stopped.case["actionExecuted"])
+        self.assertIn("The install was not approved.", stopped.case["outcome"])
+
     def test_approve_calls_agent2_then_agent3(self):
         approved = apply(self.at_approval(SOFTWARE).case, "approve")
         self.assertEqual(approved.job["agent"], "agent2")
@@ -103,6 +125,43 @@ class RouteTests(unittest.TestCase):
         testing = run_pending(approved.case, approved.job)
         self.assertEqual(testing.job["agent"], "agent3")
         self.assertEqual(testing.job["task"], "test")
+
+    def test_a_present_install_closes_and_does_not_queue_resolve(self):
+        testing = self.at_test(SOFTWARE)
+        case = testing.case
+        case["action"] = "Install Microsoft PowerPoint"
+        case["programName"] = "Microsoft PowerPoint"
+        case["programVersion"] = "16.115.26112915"
+        case["programSource"] = "Homebrew"
+        case["selfTest"] = {"ok": False, "detail": "The installed program is not version 16.115.26112915 from Homebrew."}
+        case["actionExecuted"] = False
+        present = {
+            "ok": True,
+            "installed": True,
+            "version": "16.115",
+            "source": "Applications",
+            "availableVersion": "16.115.26112915",
+            "availableSource": "Homebrew",
+        }
+        with patch("agent3.program_status", return_value=present):
+            finished = run_pending(case, testing.job, passed=True)
+        self.assertEqual(finished.case["status"], "fixed")
+        self.assertEqual(finished.case["step"], "closed")
+        self.assertIsNone(finished.job)
+
+        again = self.at_test(SOFTWARE)
+        other = dict(again.case)
+        other["action"] = "Install Microsoft PowerPoint"
+        other["programName"] = "Microsoft PowerPoint"
+        other["programVersion"] = "16.115.26112915"
+        other["programSource"] = "Homebrew"
+        other["selfTest"] = {"ok": False}
+        missing = {"ok": True, "installed": False, "version": "", "source": "", "availableVersion": "", "availableSource": ""}
+        with patch("agent3.program_status", return_value=missing):
+            returned = run_pending(other, again.job, passed=True)
+        self.assertEqual(returned.job["agent"], "agent2")
+        self.assertEqual(returned.job["task"], "resolve")
+        self.assertNotEqual(returned.case["step"], "closed")
 
     def test_passed_test_closes_as_fixed(self):
         testing = self.at_test(SOFTWARE)

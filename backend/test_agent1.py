@@ -2,7 +2,9 @@
 
 import ctypes
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,6 +19,8 @@ from agent1 import (
     decide,
     investigate,
 )
+from orchestrator import apply, finish_investigation, open_case
+from store import case_context, connect, create_case, prepare
 from tools import MEMORYSTATUSEX, parse_search_results, system_info, web_browse
 
 
@@ -58,6 +62,7 @@ class FakeClient:
 
     def chat(self, messages, tools=None, temperature=0.2, max_tokens=900):
         self.calls.append(tools)
+        self.messages = messages
         text, tool_calls = self.replies.pop(0)
         return AIResponse(text=text, tool_calls=tool_calls)
 
@@ -65,8 +70,9 @@ class FakeClient:
 class Agent1Tests(unittest.TestCase):
     def test_model_message_is_the_reply(self):
         client = FakeClient([(SOFTWARE_REPLY, [])])
-        with patch("agent1._recent_reports", return_value=[]):
-            result = investigate({"report": "route software"}, client=client)
+        clear = {"ok": True, "issues": [], "summary": "No machine issue found.", "kind": "machine", "crashes": []}
+        with patch("agent1._recent_reports", return_value=[]), patch("agent1.check_machine", return_value=clear), patch("agent1.check_software", return_value=clear):
+            result = investigate({"report": "The application crashed"}, client=client)
         self.assertEqual(result["classification"], "software")
         self.assertEqual(result["summary"], "A test summary.")
         self.assertEqual(result["evidence"], ["Test evidence"])
@@ -91,12 +97,83 @@ class Agent1Tests(unittest.TestCase):
             result = investigate(case, client=client)
         searched.assert_not_called()
         self.assertTrue(result["logsUsed"])
-        self.assertIn("The disk was full.", result["summary"])
+        self.assertIn("The disk was full.", client.messages[-1]["content"])
+        self.assertNotIn("The disk was full.", result["summary"])
+        self.assertNotIn("Previous logs", result["summary"])
+        self.assertNotIn("Earlier case", result["summary"])
+
+    def test_a_new_install_or_uninstall_reply_stays_on_this_case(self):
+        related = [{
+            "id": 12,
+            "report": "Uninstall Creative Cloud",
+            "summary": "I can remove Creative Cloud. Previous logs: Earlier case 11: the disk was full.",
+            "outcome": "Fixed.",
+        }]
+        status = {
+            "ok": True,
+            "installed": True,
+            "version": "6.4.1",
+            "source": "Applications",
+            "availableVersion": "6.4.1",
+            "availableSource": "Homebrew",
+        }
+        replies = []
+        for system in ("Darwin", "Windows", "Linux"):
+            with self.subTest(system=system), patch("agent1.platform.system", return_value=system), patch(
+                "agent1.program_status", return_value=status
+            ), patch("agent1.matching_products", return_value=[]):
+                installed = investigate({"report": "Install Creative Cloud", "related": related})
+                removed = investigate({"report": "Uninstall Creative Cloud", "related": related})
+            replies.append((installed["summary"], removed["summary"]))
+            self.assertEqual(installed["summary"], "I can install Creative Cloud 6.4.1 from Homebrew.")
+            self.assertEqual(removed["summary"], "I can remove Creative Cloud 6.4.1.")
+            for result in (installed, removed):
+                self.assertNotIn("Previous logs", result["summary"])
+                self.assertNotIn("Earlier case", result["summary"])
+                self.assertNotIn("the disk was full", result["summary"].lower())
+        self.assertEqual(replies[0], replies[1])
+        self.assertEqual(replies[1], replies[2])
+
+    def test_install_and_remove_do_not_pull_an_unrelated_case_into_the_reply(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "helper.db"
+            prepare(database)
+            connection = connect(database)
+            try:
+                old = create_case(connection, {
+                    "status": "fixed",
+                    "report": "Uninstall Spotify",
+                    "summary": "I can remove Spotify. Previous logs: Earlier case 12: the disk was full.",
+                    "outcome": "Fixed.",
+                    "step": "closed",
+                })
+                current = create_case(connection, {
+                    "status": "investigating",
+                    "report": "Install Firefox",
+                    "step": "investigating",
+                })
+                context = case_context(connection, current["id"], "Install Firefox")
+                shared = case_context(connection, current["id"], "Uninstall Spotify")
+            finally:
+                connection.close()
+        self.assertEqual(context["related"], [])
+        self.assertEqual([item["id"] for item in shared["related"]], [old["id"]])
+        text = f"{shared['related'][0]['summary']}"
+        with patch("agent1.program_status", return_value={"ok": True, "installed": True, "version": "3", "source": "Applications", "availableVersion": "", "availableSource": ""}):
+            reply = investigate({
+                "report": "Uninstall Spotify",
+                "related": shared["related"],
+            })
+        self.assertNotIn("Previous logs", reply["summary"])
+        self.assertNotIn("Earlier case", reply["summary"])
+        self.assertNotIn("the disk was full", reply["summary"].lower())
+        self.assertNotIn(text, reply["summary"])
 
     def test_unknown_error_searches_before_the_final_answer(self):
         client = FakeClient([(UNKNOWN_REPLY, []), (SEARCH_REPLY, [])])
         search = {"ok": True, "results": [{"title": "Disk full", "url": "https://example.com/help"}]}
-        with patch("agent1.web_search", return_value=search) as searched:
+        clear = {"ok": True, "issues": [], "summary": "No machine issue found.", "kind": "machine", "crashes": []}
+        with patch("agent1.check_machine", return_value=clear), patch("agent1.check_software", return_value=clear), patch("agent1.web_search", return_value=search) as searched:
             result = investigate({"report": "It just stopped"}, client=client)
         searched.assert_called_once()
         self.assertTrue(result["searched"])
@@ -106,30 +183,63 @@ class Agent1Tests(unittest.TestCase):
     def test_model_can_request_a_web_search_tool(self):
         call = ToolCall(name="web_search", arguments={"query": "a test problem"}, call_id="call-1")
         client = FakeClient([("", [call]), (SEARCH_REPLY, [])])
-        with patch("agent1.execute_tool", return_value={"ok": True, "results": []}) as tool:
-            result = investigate({"report": "route software"}, client=client)
+        clear = {"ok": True, "issues": [], "summary": "No machine issue found.", "kind": "machine", "crashes": []}
+        with patch("agent1._recent_reports", return_value=[]), patch("agent1.check_machine", return_value=clear), patch("agent1.check_software", return_value=clear), patch("agent1.execute_tool", return_value={"ok": True, "results": []}) as tool:
+            result = investigate({"report": "The application crashed"}, client=client)
         tool.assert_called_once()
         self.assertEqual(tool.call_args.args[0], "web_search")
         self.assertTrue(result["searched"])
         self.assertEqual(len(client.calls), 2)
 
-    def test_install_request_is_kept_when_the_model_talks_about_a_crash(self):
-        reply = """{
-          "classification": "software",
-          "summary": "A crash should be fixed before installing anything.",
-          "evidence": ["JetsamEvent"],
-          "action": "",
-          "actionDetail": "",
-          "advice": "Download Spotify from the website.",
-          "identified": true
-        }"""
-        client = FakeClient([(reply, [])])
-        with patch("agent1._recent_reports", return_value=[]):
+    def test_install_request_names_version_and_source_without_a_full_diagnosis(self):
+        client = FakeClient([(SOFTWARE_REPLY, [])])
+        status = {
+            "ok": True,
+            "installed": False,
+            "version": "",
+            "source": "",
+            "availableVersion": "1.2.3",
+            "availableSource": "Homebrew",
+        }
+        with patch("agent1.program_status", return_value=status) as status_call, patch("agent1.check_machine") as machine, patch("agent1.check_software") as software, patch("agent1.check_kernel") as kernel:
             result = investigate({"report": "Install Spotify"}, client=client)
+        status_call.assert_called_once()
+        machine.assert_not_called()
+        software.assert_not_called()
+        kernel.assert_not_called()
+        self.assertEqual(client.calls, [])
         self.assertEqual(result["action"], "Install Spotify")
         self.assertEqual(result["classification"], "software")
         self.assertEqual(result["advice"], "")
-        self.assertIn("install Spotify", result["summary"])
+        self.assertEqual(result["programName"], "Spotify")
+        self.assertEqual(result["programVersion"], "1.2.3")
+        self.assertEqual(result["programSource"], "Homebrew")
+        self.assertIn("1.2.3", result["summary"])
+        self.assertIn("Homebrew", result["summary"])
+
+    def test_an_unclear_report_asks_for_detail_and_does_not_queue_agent2(self):
+        client = FakeClient([(SOFTWARE_REPLY, [])])
+        result = investigate({"report": "describe bluetooth configure"}, client=client)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(result["classification"], "unknown")
+        self.assertEqual(result["action"], "")
+        self.assertIn("more", result["summary"].lower())
+        opened = open_case("describe bluetooth configure")
+        reviewed = finish_investigation(opened.case, result)
+        self.assertEqual(reviewed.case["step"], "review")
+        self.assertIsNone(reviewed.job)
+        accepted = apply(reviewed.case, "accept")
+        self.assertEqual(accepted.case["step"], "review")
+        self.assertIsNone(accepted.job)
+
+    def test_a_blocked_uninstall_name_asks_for_the_program(self):
+        client = FakeClient([(SOFTWARE_REPLY, [])])
+        result = investigate({"report": "Uninstall system"}, client=client)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(result["classification"], "unknown")
+        self.assertEqual(result["action"], "")
+        self.assertEqual(result["programName"], "")
+        self.assertIn("program name", result["summary"].lower())
 
     def test_unrelated_crash_does_not_become_the_action(self):
         reply = """{
@@ -142,8 +252,9 @@ class Agent1Tests(unittest.TestCase):
           "identified": true
         }"""
         client = FakeClient([(reply, [])])
-        with patch("agent1._recent_reports", return_value=[]):
-            result = investigate({"report": "describe bluetooth configure"}, client=client)
+        status = {"ok": True, "installed": True, "version": "1", "source": "macOS", "availableVersion": "", "availableSource": ""}
+        with patch("agent1._recent_reports", return_value=[]), patch("agent1.program_status", return_value=status):
+            result = investigate({"report": "Bluetooth will not connect"}, client=client)
         self.assertEqual(result["action"], "")
 
     def test_unrelated_memory_log_is_not_a_software_issue(self):

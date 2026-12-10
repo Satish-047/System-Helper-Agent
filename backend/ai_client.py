@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -209,24 +210,14 @@ class AIClient:
             "AI",
             f"request model={self.config.model} url={url} messages={len(messages)} tools={len(tools or [])} max_tokens={max_tokens}",
         )
-        response = self._requests.post(
-            url,
-            headers=self._headers(),
-            json=payload,
-            timeout=(10, timeout),  # 10s connect timeout, long read timeout for local models
-        )
+        response = self._post(url, payload, timeout)
         if response.status_code == 400 and self._no_thinking:
             # The provider does not know chat_template_kwargs. Remember that
             # and retry once without it.
             console("AI", f"response status=400 from {url}; retrying without chat_template_kwargs")
             self._no_thinking = False
             payload.pop("chat_template_kwargs", None)
-            response = self._requests.post(
-                url,
-                headers=self._headers(),
-                json=payload,
-                timeout=(10, timeout),
-            )
+            response = self._post(url, payload, timeout)
         if response.status_code >= 400:
             console("AI", f"response error status={response.status_code} url={url} body={response.text[:800]!r}")
         response.raise_for_status()
@@ -264,6 +255,37 @@ class AIClient:
         else:
             console("AI", f"response had no tool calls model={self.config.model}")
         return AIResponse(text=text, tool_calls=tool_calls)
+
+    def _post(self, url: str, payload: dict[str, Any], timeout: float):
+        """Send one request. Stop returns here instead of waiting out the model timeout."""
+        from runs import TaskStopped, cancelled
+
+        if cancelled():
+            raise TaskStopped()
+        box: dict[str, Any] = {}
+
+        def send() -> None:
+            try:
+                box["response"] = self._requests.post(
+                    url,
+                    headers=self._headers(),
+                    json=payload,
+                    timeout=(10, timeout),
+                )
+            except Exception as exc:  # noqa: BLE001
+                box["error"] = exc
+
+        worker = threading.Thread(target=send, daemon=True)
+        worker.start()
+        while worker.is_alive():
+            if cancelled():
+                raise TaskStopped()
+            worker.join(0.05)
+        if cancelled():
+            raise TaskStopped()
+        if "error" in box:
+            raise box["error"]
+        return box["response"]
 
     def is_configured(self) -> bool:
         return bool(self.config.api_key) and self.is_enabled()

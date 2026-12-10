@@ -1,13 +1,8 @@
-"""Agent 3 retests the original report.
+"""Agent 3 retests the approved result.
 
-It reads Agent 2's note, then decides whether the symptom passed. It has the
-same tools as Agent 2: machine checks, web search, temporary-file cleanup,
-service restart, and this case's kernel and scratch files. Cleanup and
-service restart run when repairs are enabled. For a kernel change it also
-decides whether the new configuration is suitable. The user's report that
-the problem remains is final. When the model is not available, the user's
-pass or fail answer is kept, and kernel suitability is read from the case
-files when those files exist.
+It reads the stored program name, version, and source, and Agent 2's self-test.
+It does not run a fresh full diagnosis and it does not change the computer.
+Every write tool is refused. The orchestrator closes the case.
 """
 
 from __future__ import annotations
@@ -15,116 +10,250 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from actions import action_kind, installed_release, product_present
 from activity import console, model_where, note
-from agent1 import check_kernel, check_machine, check_software
-from agent2 import _tool_definitions, case_dir, is_kernel_case, run_tool
+from runs import TaskStopped
 from agent_bus import handoff_from
 from ai_client import AIClient, ToolCall
+from tools import (
+    READ_TOOLS,
+    case_kernel_dir,
+    check_disk_space,
+    definitions_for,
+    execute_tool,
+    program_status,
+    read_kernel_config,
+    run_command,
+    tool_refusal,
+)
 
 
 def verify(case: dict, *, passed: bool = True, suitable: bool = True, client: AIClient | None = None) -> dict[str, Any]:
-    """Retest one case. The model may use every built-in tool."""
+    """Retest the approved action. The user's 'gone' does not pass this by itself."""
+    del suitable
+    kind = action_kind(str(case.get("action") or ""))
+    file_suitable = kernel_suitable(case)
+    own = _agent2_checked(case)
     console(
         "Agent 3",
-        f"step start case={case.get('id')} user_passed={passed} caller_suitable={suitable} "
-        f"action={case.get('action')!r} model={client is not None}",
+        f"step start case={case.get('id')} user_passed={passed} kind={kind} "
+        f"self_test={own} file_suitable={file_suitable} action={case.get('action')!r}",
     )
-    note("Agent 3 · retesting the original problem", "Agent 3 · Retesting")
-    note("Agent 3 · comparing the result with the report", "Agent 3 · Retesting")
-    file_suitable = kernel_suitable(case)
-    console("Agent 3", f"step kernel file suitable={file_suitable}")
-    if client is None:
-        console("Agent 3", "step no model; keeping the user's pass or fail answer")
-        result = _from_report(passed=passed, suitable=suitable, file_suitable=file_suitable)
-        console("Agent 3", f"step done passed={result.get('passed')} suitable={result.get('suitable')} evidence={result.get('evidence')!r}")
-        note("Agent 3 · retest finished", "Reviewing")
-        return result
-    try:
-        report = str(case.get("report", ""))
-        checks = {}
-        for name, label, run in (
-            ("machine", "disk, memory, load, and network", check_machine),
-            ("software", "running programs and crash reports", lambda: check_software(report)),
-            ("kernel", "kernel reports", lambda: check_kernel(report)),
-        ):
-            note(f"Agent 3 · checking {label}", "Agent 3 · Retesting")
-            checks[name] = run()
-            console("Agent 3", f"step {name} check issues={checks[name].get('issues')} summary={checks[name].get('summary')!r}")
-            _preview_check(name, checks[name])
-        note("Agent 3 · the model is thinking through the retest", "Agent 3 · Thinking")
-        console("Agent 3", f"step calling model {model_where(client)}")
-        parsed, tool_results = _ask_model(client, case, passed=passed, suitable=suitable, checks=checks)
-        console("Agent 3", f"step model parsed {parsed}")
-    except Exception as exc:  # noqa: BLE001
-        console("Agent 3", f"step model call failed: {exc}")
-        result = _from_report(passed=passed, suitable=suitable, file_suitable=file_suitable)
-        result["evidence"] = f"{result['evidence']} The model could not be used ({exc})."
-        console("Agent 3", f"step done passed={result.get('passed')} suitable={result.get('suitable')} evidence={result.get('evidence')!r}")
-        note("Agent 3 · retest finished", "Reviewing")
-        return result
-    observations = [str(item) for item in parsed.get("evidence") or []]
-    summary = str(parsed.get("summary") or "").strip()
-    decided = bool(passed) and bool(parsed.get("passed", passed))
-    # Agent 2's own check is part of the retest. A repair that did not land fails.
-    own_check = _agent2_checked(case)
-    if own_check is False:
-        console("Agent 3", "step Agent 2 self-test failed, so this retest fails")
-        decided = False
-        if "did not" not in summary.lower():
-            summary = f"Agent 2's self-test failed. {summary}".strip()
-    suitable_result = file_suitable if file_suitable is not None else bool(parsed.get("suitable", suitable))
-    console("Agent 3", f"step done passed={decided} suitable={suitable_result} summary={summary!r}")
+    note("Agent 3 · retesting the approved result", "Agent 3 · Retesting")
+    decided, failed, suitable_result = _decide(case, kind, user_passed=bool(passed), own=own, file_suitable=file_suitable)
+    summary = _summary(decided, failed, own=own, user_passed=bool(passed))
+    tool_results: list[dict[str, Any]] = []
+    fallback = client is None
+    if client is not None:
+        try:
+            note("Agent 3 · the model is thinking through the retest", "Agent 3 · Thinking")
+            console("Agent 3", f"step calling model {model_where(client)}")
+            _parsed, tool_results = _ask_model(client, case, passed=bool(passed), failed=failed)
+            fallback = False
+        except TaskStopped:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            console("Agent 3", f"step model call failed: {exc}")
+            summary = f"{summary} The model could not be used ({exc})."
+            fallback = True
+    console("Agent 3", f"step done passed={decided} suitable={suitable_result} failedCheck={failed!r}")
     note("Agent 3 · retest finished", "Reviewing")
     return {
         "passed": decided,
         "suitable": suitable_result,
-        "evidence": summary or _evidence_line(decided, observations),
+        "failedCheck": "" if decided else failed,
+        "evidence": summary,
         "summary": summary,
-        "observations": observations,
+        "observations": [],
         "tool_results": tool_results,
-        "fallback": False,
+        "fallback": fallback,
     }
 
 
 def kernel_suitable(case: dict) -> bool | None:
-    """Read the case files. None means this retest has no kernel file to judge."""
-    if not is_kernel_case(case, case.get("pendingTask")):
+    """False when this case file does not hold the approved text."""
+    kind = action_kind(str(case.get("action") or ""))
+    if kind != "kernel" and not case.get("kernel"):
         return None
-    folder = case_dir(case, "kernel")
-    if folder is None:
+    folder = case_kernel_dir(case)
+    if folder is None or not folder.is_dir():
         return None
     current = folder / "current.conf"
-    backup = folder / "backup.conf"
-    if not current.exists() or not backup.exists():
-        return None
-    text = current.read_text(encoding="utf-8")
-    previous = backup.read_text(encoding="utf-8")
-    if text == previous or "unsuitable" in text.lower():
+    if not current.is_file():
         return False
-    return True
+    approved = " ".join(str(case.get("actionDetail") or case.get("action") or "").split())[:500]
+    try:
+        text = current.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return text == approved.strip()
 
 
-def _from_report(*, passed: bool, suitable: bool, file_suitable: bool | None) -> dict[str, Any]:
-    decided = file_suitable if file_suitable is not None else bool(suitable)
-    reported = "The user reported that the problem is gone." if passed else "The user reported that the problem remains."
-    text = f"{reported} No model was called."
-    return {
-        "passed": bool(passed),
-        "suitable": decided,
-        "evidence": text,
-        "summary": text,
-        "observations": [],
-        "fallback": True,
-    }
+def _decide(
+    case: dict,
+    kind: str,
+    *,
+    user_passed: bool,
+    own: bool | None,
+    file_suitable: bool | None,
+) -> tuple[bool, str, bool]:
+    suitable_result = True if file_suitable is None else file_suitable
+    if not user_passed:
+        return False, "the original symptom still present", suitable_result
+    if kind == "install":
+        passed, failed = _install_retest(case)
+        return passed, failed, suitable_result
+    if kind == "uninstall" and _listed_names(case):
+        passed, failed = _uninstall_retest(case)
+        if not passed:
+            return False, failed, suitable_result
+    if own is not True:
+        failed = "case file different" if file_suitable is False else "repair check failed"
+        return False, failed, suitable_result
+    if kind == "kernel" and file_suitable is False:
+        return False, "case file different", False
+    passed, failed = _retest_kind(case, kind)
+    if kind == "kernel":
+        suitable_result = True if file_suitable is None else file_suitable
+    return passed, failed, suitable_result
 
 
-def _preview_check(name: str, check: dict[str, Any]) -> None:
-    """One live line for the activity panel. The raw command output stays off it."""
-    summary = " ".join(str(check.get("summary") or "").split())
-    if not summary:
-        issues = [str(item) for item in check.get("issues") or []]
-        summary = " ".join(issues) if issues else f"The {name} recheck finished."
-    note(f"Agent 3 · {summary}", "Agent 3 · Retesting")
+def _retest_kind(case: dict, kind: str) -> tuple[bool, str]:
+    if kind == "install":
+        return _install_retest(case)
+    if kind == "uninstall":
+        return _uninstall_retest(case)
+    if kind == "appearance":
+        return _appearance_retest(case)
+    if kind == "fault":
+        return _fault_retest(case)
+    return True, ""
+
+
+def _program(case: dict) -> tuple[str, str, str]:
+    name = str(case.get("programName") or "").strip()
+    version = str(case.get("programVersion") or "").strip()
+    source = str(case.get("programSource") or "").strip()
+    handoff = handoff_from(case.get("inbox") or [], "agent1")
+    return (
+        name or str(handoff.get("programName") or "").strip(),
+        version or str(handoff.get("programVersion") or "").strip(),
+        source or str(handoff.get("programSource") or "").strip(),
+    )
+
+
+def _install_retest(case: dict) -> tuple[bool, str]:
+    name, version, source = _program(case)
+    if not name:
+        return False, "missing program"
+    status = program_status(name, roots=case.get("appRoots"))
+    return installed_release(status, version, source)
+
+
+def _listed_names(case: dict) -> list[str]:
+    """Confirmed product names. A single programName is not this list."""
+    names = _name_list(case.get("programNames"))
+    if names:
+        return names
+    handoff = handoff_from(case.get("inbox") or [], "agent1")
+    return _name_list(handoff.get("programNames"))
+
+
+def _name_list(value: object) -> list[str]:
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError:
+                return []
+        else:
+            value = [text]
+    if not isinstance(value, list):
+        return []
+    names = []
+    seen = set()
+    for item in value:
+        name = " ".join(str(item or "").split()).strip()
+        key = name.casefold()
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        names.append(name)
+    return names
+
+
+def _uninstall_retest(case: dict) -> tuple[bool, str]:
+    listed = _listed_names(case)
+    if listed:
+        roots = case.get("appRoots")
+        for name in listed:
+            if product_present(name, roots):
+                return False, "program still present"
+        return True, ""
+    name, _version, _source = _program(case)
+    if not name:
+        action = str(case.get("action") or "")
+        name = action.split(" ", 1)[1].strip() if action.lower().startswith("uninstall ") else ""
+    if not name:
+        return False, "program still present"
+    status = program_status(name, roots=case.get("appRoots"))
+    if status.get("installed"):
+        return False, "program still present"
+    return True, ""
+
+
+def _appearance_retest(case: dict) -> tuple[bool, str]:
+    text = str(case.get("action") or "").lower()
+    wants_dark = "dark mode" in text and "light mode" not in text
+    wants_light = "light mode" in text
+    if wants_dark or wants_light:
+        result = run_command(["defaults", "read", "-g", "AppleInterfaceStyle"], timeout=5, quiet=True)
+        current_dark = str(result.get("stdout") or "").strip().lower() == "dark"
+        if wants_dark and not current_dark:
+            return False, "setting unchanged"
+        if wants_light and current_dark:
+            return False, "setting unchanged"
+    if "dock" in text:
+        result = run_command(["defaults", "read", "com.apple.dock", "autohide"], timeout=5, quiet=True)
+        hide = str(result.get("stdout") or "").strip() == "1"
+        wants_hidden = not any(word in text for word in ("show the dock", "turn the dock on"))
+        if result.get("ok") and wants_hidden != hide:
+            return False, "setting unchanged"
+    return True, ""
+
+
+def _fault_retest(case: dict) -> tuple[bool, str]:
+    """Recheck only the signal in the original report. A healthy disk does not decide an install."""
+    report = str(case.get("report") or "").lower()
+    if any(word in report for word in ("disk", "storage")):
+        disk = check_disk_space()
+        if disk.get("ok"):
+            free_percent = float(disk.get("free_percent") or 100)
+            free_gb = float(disk.get("free_gb") or 999)
+            if free_percent < 10 or free_gb < 15:
+                return False, "the original symptom still present"
+    if any(word in report for word in ("wifi", "wi-fi", "internet", "network")) and "driver" not in report:
+        from tools import check_network
+
+        if not check_network().get("ok"):
+            return False, "the original symptom still present"
+    return True, ""
+
+
+def _summary(passed: bool, failed: str, *, own: bool | None, user_passed: bool) -> str:
+    if not user_passed:
+        return "The user reported that the problem remains. The check that failed: the original symptom still present."
+    if passed:
+        return "The retest passed."
+    if failed not in {"missing program", "wrong version", "wrong source", "program still present"}:
+        if own is False:
+            return "Agent 2's self-test failed."
+        if own is None:
+            return "Agent 2 left no self-test."
+    return f"The retest failed: {failed}."
 
 
 def _agent2_checked(case: dict) -> bool | None:
@@ -132,16 +261,18 @@ def _agent2_checked(case: dict) -> bool | None:
     handoff = handoff_from(case.get("inbox") or [], "agent2")
     test = handoff.get("selfTest")
     if not isinstance(test, dict) or "ok" not in test:
+        test = case.get("selfTest")
+    if not isinstance(test, dict) or "ok" not in test:
         return None
     return bool(test.get("ok"))
 
 
-def _ask_model(client: AIClient, case: dict, *, passed: bool, suitable: bool, checks: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _ask_model(client: AIClient, case: dict, *, passed: bool, failed: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _agent_prompt()},
-        {"role": "user", "content": _user_prompt(case, passed=passed, suitable=suitable, checks=checks)},
+        {"role": "user", "content": _user_prompt(case, passed=passed, failed=failed)},
     ]
-    tools = _tool_definitions(str(case.get("pendingTask") or "test"), bool(case.get("kernel")))
+    tools = definitions_for("agent3", case)
     ran: list[dict[str, Any]] = []
     parsed: dict[str, Any] = {}
     for round_number in range(1, 5):
@@ -159,7 +290,6 @@ def _ask_model(client: AIClient, case: dict, *, passed: bool, suitable: bool, ch
         console("Agent 3", "step model kept calling tools; asking once without tools")
         response = client.chat(messages, tools=None, temperature=0.2, max_tokens=700)
         parsed = _parse_json(response.text)
-        console("Agent 3", f"step model text-only parse {parsed}")
     return parsed, ran
 
 
@@ -168,8 +298,20 @@ def _run_tool_round(case: dict, messages: list[dict[str, Any]], text: str, calls
     tool_calls = []
     for index, call in enumerate(calls):
         console("Agent 3", f"step tool {call.name} args={call.arguments}")
-        result = run_tool(case, call.name, call.arguments, speaker="Agent 3")
-        console("Agent 3", f"step tool {call.name} ok={result.get('ok')} message={result.get('message') or result.get('error')!r}")
+        refusal = tool_refusal("agent3", call.name, case)
+        if refusal or call.name not in READ_TOOLS:
+            result = {
+                "ok": False,
+                "tool": call.name,
+                "message": refusal or "Agent 3 cannot run this tool.",
+                "refused": True,
+            }
+        elif call.name == "read_kernel_config":
+            folder = case_kernel_dir(case)
+            result = read_kernel_config("" if folder is None else str(folder))
+        else:
+            result = execute_tool(call.name, call.arguments, speaker="Agent 3")
+        console("Agent 3", f"step tool {call.name} ok={result.get('ok')} refused={result.get('refused')}")
         ran.append(result)
         call_id = call.call_id or f"call_{index}"
         tool_calls.append({
@@ -184,48 +326,31 @@ def _run_tool_round(case: dict, messages: list[dict[str, Any]], text: str, calls
 
 def _agent_prompt() -> str:
     return (
-        "You are Agent 3 in System Helper. Read the earlier logs and Agent 2's handoff first. "
-        "You have the same full tool access as Agent 2: "
-        "machine checks, web search, temporary-file cleanup, service restart, and this case's files. "
-        "Retest the original report. Use web_search when the logs do not show whether the fix is correct. "
-        "If the user says the problem remains, or Agent 2's self-test failed, passed must be false. "
-        "When the work is wrong, the summary must say what Agent 2 should do on the return. "
-        "Judge the original report only. An unrelated crash log must not fail the retest. "
-        "For a kernel change, suitable is false when the new configuration should be restored. "
+        "You are Agent 3 in System Helper. Retest the approved result. "
+        "You cannot install, remove, clean files, restart a service, or write the case file. "
+        "Do not name a different program or a different repair. "
+        "The fact check has already been decided. Explain that result. "
         "Reply with one JSON object only: "
         '{"passed": true, "suitable": true, "summary": "what the retest found", "evidence": ["observation"]}.'
     )
 
 
-def _user_prompt(case: dict, *, passed: bool, suitable: bool, checks: dict[str, Any]) -> str:
+def _user_prompt(case: dict, *, passed: bool, failed: str) -> str:
+    name, version, source = _program(case)
     lines = [
         f"Original report: {case.get('report', '')}",
-        f"Action taken: {case.get('action', '')}",
+        f"Approved action: {case.get('action', '')}",
+        f"Program: {name}",
+        f"Version: {version}",
+        f"Source: {source}",
         f"The user says the problem is gone: {bool(passed)}",
-        f"Kernel case: {bool(case.get('kernel'))}",
-        f"Caller suitability note: {bool(suitable)}",
+        f"Failed check: {failed or 'none'}",
     ]
-    for name, check in checks.items():
-        issues = check.get("issues") or []
-        if issues:
-            lines.append(f"{name} issues still present: " + " ".join(issues))
-        else:
-            lines.append(f"{name} recheck found nothing to report.")
     earlier = handoff_from(case.get("inbox") or [], "agent2")
     if earlier:
         lines.append("Agent 2 handoff:")
         lines.append(json.dumps(earlier))
-    for item in (case.get("history") or [])[-8:]:
-        detail = str(item.get("detail") or "").strip()
-        if detail:
-            lines.append(f"Log {item.get('event', '')}: {detail[:240]}")
     return "\n".join(lines)
-
-
-def _evidence_line(passed: bool, observations: list[str]) -> str:
-    head = "The retest passed." if passed else "The retest failed."
-    extra = " ".join(observations).strip()
-    return f"{head} {extra}".strip()
 
 
 def _parse_json(text: str) -> dict[str, Any]:

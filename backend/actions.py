@@ -16,11 +16,12 @@ own rules rather than one shared command:
 
 An install uses Homebrew on macOS, winget/Chocolatey/Scoop on Windows, and
 Flatpak, snap, or the distribution package manager on Linux. Homebrew is
-never used on Windows or Linux. A package-manager record whose application
-files are gone is installed again, and that is not reported as done until
-the application is present. A Dock or appearance change uses this account's
-settings. Nothing here asks for a password or calls sudo unless this
-account can already do so without one.
+never used on Windows or Linux. A privileged install opens the operating
+system's own approval dialog: the Mac lock window, User Account Control, or
+the polkit dialog. The password is never read, stored, or typed into the
+panel. The case waits until that dialog closes. The action is applied only
+when the application is present afterwards. A cancelled dialog is not applied.
+A Dock or appearance change uses this account's settings.
 
 On Windows an approved network or Wi-Fi driver repair runs from
 windows_repairs. Those repairs raise the Windows permission prompt.
@@ -29,19 +30,36 @@ windows_repairs. Those repairs raise the Windows permission prompt.
 from __future__ import annotations
 
 import base64
+import json
 import os
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import time
 from pathlib import Path
 from typing import Any
 
+from store import DATA_DIR
+
 import windows_repairs
 from activity import console, note
 from proof import repairs_enabled
-from tools import run_command
+from tools import (
+    is_kernel_action,
+    iter_programs,
+    macos_app_roots,
+    macos_application,
+    name_contains,
+    names_match,
+    product_folder,
+    program_status,
+    run_command,
+    walk_install_entries,
+    windows_program_roots,
+    windows_program_state,
+)
 
 BLOCKED_NAMES = {
     "app",
@@ -116,31 +134,268 @@ SUPPORT_FOLDERS = (
 
 
 def perform_approved(case: dict) -> dict[str, Any] | None:
-    """Carry out the approved action. Return None when it is not one of these changes."""
-    console("Agent 2", f"step perform_approved action={case.get('action')!r} detail={case.get('actionDetail')!r}")
+    """Carry out the approved action. The original report is not consulted."""
+    action = str(case.get("action") or "")
+    console("Agent 2", f"step perform_approved action={action!r} detail={case.get('actionDetail')!r}")
     if not repairs_enabled():
         console("Agent 2", "step perform_approved skipped because repairs are disabled")
         return None
     if windows_repairs.is_windows():
-        # Only the approved action chooses a Windows repair, never the report.
-        repair = windows_repairs.find(str(case.get("action") or ""))
+        repair = windows_repairs.find(action)
         if repair is not None:
             console("Agent 2", f"step windows repair key={repair.key} title={repair.title!r}")
             return windows_repairs.run(repair)
-    fields = [str(case.get(key) or "") for key in ("action", "actionDetail", "report")]
-    source = next((field for field in fields if _kind(field)), " ".join(fields))
-    kind = _kind(source)
+    kind = _kind(action)
     console(
         "Agent 2",
-        f"step dispatch kind={kind!r} source={source!r} target={_target_name(source)!r} package={_package_name(source)!r}",
+        f"step dispatch kind={kind!r} action={action!r} target={_target_name(action)!r} package={_package_name(action)!r}",
     )
     if kind == "uninstall":
-        return uninstall_application(case, _target_name(source))
+        return _uninstall_approved(case, action)
     if kind == "install":
-        return install_package(_target_name(source) or source)
+        return _install_approved_action(case, action)
     if kind == "appearance":
-        return set_appearance(source)
+        return set_appearance(action)
     return None
+
+
+def action_kind(action: str) -> str:
+    """install, uninstall, repair, appearance, kernel, or fault. The report is ignored."""
+    text = str(action or "")
+    if is_kernel_action(text):
+        return "kernel"
+    kind = _kind(text)
+    if kind:
+        return kind
+    if text.lower().strip().startswith("repair") or windows_repairs.find(text) is not None:
+        return "repair"
+    return "fault"
+
+
+def same_version(left: object, right: object) -> bool:
+    """Same release when the segments match, or the shorter one leads the longer one.
+
+    16.115 and 16.115.26112915 are one release. 1.2.3 and 1.2.30 are not:
+    a segment has to be equal, and a string prefix is not enough.
+    """
+    found = _version_segments(left)
+    wanted = _version_segments(right)
+    if not found or not wanted:
+        return False
+    if len(found) > len(wanted):
+        found, wanted = wanted, found
+    return wanted[: len(found)] == found
+
+
+def _version_segments(value: object) -> list[str]:
+    text = str(value or "").strip()
+    if not text:
+        return []
+    return [part.strip() for part in text.split(".")]
+
+
+def installed_release(status: dict, version: str, source: str) -> tuple[bool, str]:
+    """The application on disk is the approved release from the approved source.
+
+    An empty on-disk version uses the package manager's version. Applications
+    and Programs are the folder the installer used, so they match when that
+    manager supplied the package.
+    """
+    if not status.get("installed"):
+        return False, "missing program"
+    found = str(status.get("version") or "").strip()
+    if not found:
+        found = str(status.get("availableVersion") or "").strip()
+    if version and not same_version(found, version):
+        return False, "wrong version"
+    if source and not _approved_source(status, source):
+        return False, "wrong source"
+    return True, ""
+
+
+def _approved_source(status: dict, source: str) -> bool:
+    disk = status.get("source")
+    if same_source(disk, source):
+        return True
+    if str(disk or "").strip().lower() not in {"applications", "programs"}:
+        return False
+    available = status.get("availableSource")
+    manager = status.get("installedSource")
+    return same_source(available, source) or same_source(manager, source)
+
+
+def same_source(left: object, right: object) -> bool:
+    aliases = {
+        "brew": "homebrew",
+        "cask": "homebrew",
+        "homebrew": "homebrew",
+        "choco": "chocolatey",
+        "chocolatey": "chocolatey",
+        "winget": "winget",
+        "scoop": "scoop",
+        "flatpak": "flatpak",
+        "snap": "snap",
+        "apt": "apt",
+        "apt-get": "apt",
+        "applications": "applications",
+        "programs": "programs",
+    }
+
+    def norm(value: object) -> str:
+        text = str(value or "").strip().lower()
+        return aliases.get(text, text)
+
+    found = norm(left)
+    wanted = norm(right)
+    return bool(found) and found == wanted
+
+
+def _uninstall_approved(case: dict, action: str) -> dict[str, Any]:
+    """Remove each confirmed program. A vendor word is never the thing removed."""
+    names = confirmed_names(case)
+    if len(names) > 1:
+        return _uninstall_each(case, names)
+    if len(names) == 1:
+        name = names[0]
+    else:
+        name = str(case.get("programName") or "").strip() or _target_name(action)
+    if name.casefold() in VENDOR_NAMES:
+        return _vendor_not_removed(case, name)
+    if name.lower() in BLOCKED_NAMES or len(name) < 3:
+        message = f'The approved action "Uninstall {name}" was not applied. The application name is too broad, so nothing was removed.'
+        return _done(False, message, [message])
+    version = str(case.get("programVersion") or "").strip()
+    status = program_status(name, roots=case.get("appRoots"))
+    if version and status.get("installed") and status.get("version") and not same_version(status.get("version"), version):
+        message = f'The approved action "Uninstall {name}" was not applied. The installed version is not {version}.'
+        return _done(False, message, [message], verified=False)
+    if not status.get("installed") and not case.get("appRoots"):
+        message = f"{name} is already not installed."
+        return _done(True, message, [f"{name} is already gone."], verified=True)
+    return uninstall_application(case, name)
+
+
+def confirmed_names(case: dict) -> list[str]:
+    """The programs the user confirmed. The vendor word is not one of them."""
+    names = _parse_names(case.get("programNames"))
+    if names:
+        return names
+    inbox = case.get("inbox") or []
+    if inbox:
+        from agent_bus import handoff_from
+
+        names = _parse_names(handoff_from(inbox, "agent1").get("programNames"))
+        if names:
+            return names
+    return []
+
+
+def _parse_names(value: object) -> list[str]:
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError:
+                return []
+        elif text:
+            value = [text]
+        else:
+            return []
+    if not isinstance(value, list):
+        return []
+    names = []
+    seen = set()
+    for item in value:
+        name = " ".join(str(item or "").split()).strip()
+        key = name.casefold()
+        if not name or key in seen or key in VENDOR_NAMES:
+            continue
+        seen.add(key)
+        names.append(name)
+    return names
+
+
+def _uninstall_each(case: dict, names: list[str]) -> dict[str, Any]:
+    """Remove one confirmed product at a time. The vendor folder stays."""
+    lines: list[str] = []
+    messages: list[str] = []
+    removed = 0
+    ok = True
+    for name in names:
+        result = uninstall_application(case, name)
+        text = str(result.get("message") or "").strip()
+        if text:
+            messages.append(text)
+        lines.extend(str(item) for item in (result.get("lines") or []))
+        removed += int(result.get("removed") or 0)
+        if not result.get("ok"):
+            ok = False
+    still = [name for name in names if product_present(name, case.get("appRoots"))]
+    if still:
+        ok = False
+    message = " ".join(messages)
+    return _done(ok, message, lines, removed=removed, verified=ok and not still)
+
+
+def _vendor_not_removed(case: dict, name: str) -> dict[str, Any]:
+    """A vendor word is a search, not a program that can be removed."""
+    found = matching_products(name, case.get("appRoots"))
+    if found:
+        listed = _join_names(found)
+        message = (
+            f'The approved action "Uninstall {name}" was not applied. '
+            f"{name} names more than one app ({listed}), so nothing was removed."
+        )
+        return _done(False, message, [message], verified=False)
+    message = f"No installed app matching {name} was found."
+    return _done(False, message, [message], verified=False)
+
+
+def _install_approved_action(case: dict, action: str) -> dict[str, Any]:
+    """Install the stored name, version, and source. Do not choose them from the report."""
+    name = str(case.get("programName") or "").strip() or _target_name(action)
+    version = str(case.get("programVersion") or "").strip()
+    source = str(case.get("programSource") or "").strip()
+    if version or source:
+        if not name or not version or not source:
+            message = f'The approved action "{action or "Install"}" was not applied. The name, version, or source could not be resolved.'
+            return _done(False, message, [message], verified=False)
+        return install_approved(name, version, source)
+    return install_package(name or action)
+
+
+def install_approved(name: str, version: str, source: str) -> dict[str, Any]:
+    """Install that version from that source, or leave the computer unchanged."""
+    status = program_status(name)
+    if installed_release(status, version, source)[0]:
+        message = f"{name} {version} is already installed from {source}."
+        return _done(True, message, [message], verified=True)
+    available_version = status.get("availableVersion")
+    available_source = status.get("availableSource")
+    selectable = same_version(available_version, version) and (not source or not available_source or same_source(available_source, source))
+    if not selectable:
+        message = (
+            f'The approved action "Install {name}" was not applied. '
+            f"The package manager cannot select version {version} from {source}."
+        )
+        return _done(False, message, [message], verified=False)
+    result = install_package(name)
+    if not result.get("ok"):
+        result["verified"] = False
+        detail = str(result.get("message") or "").strip()
+        if "was not applied" not in detail.lower():
+            result["message"] = f'The approved action "Install {name}" was not applied. {detail}'.strip()
+        return result
+    after = program_status(name)
+    if installed_release(after, version, source)[0]:
+        result["verified"] = True
+        return result
+    message = (
+        f'The approved action "Install {name}" was not applied. '
+        f"The installed program is not version {version} from {source}."
+    )
+    return _done(False, message, [message], verified=False)
 
 
 def uninstall_application(case: dict, name: str) -> dict[str, Any]:
@@ -388,27 +643,25 @@ def _homebrew_install(brew: str, token: str) -> dict[str, Any]:
     info = run_command([brew, "info", "--cask", token], timeout=60, quiet=True)
     if info.get("ok") and str(info.get("stdout") or "").strip():
         root = _caskroom_root(brew)
-        installed = (root / token).is_dir()
-        if installed and not _cask_app_missing(root, token):
+        cask_present = (root / token).is_dir()
+        if cask_present and not _cask_app_missing(root, token):
             return _done(True, f"{token} is already installed with Homebrew.", [f"{token} is already installed."], verified=True)
-        action = "reinstall" if installed else "install"
+        action = "reinstall" if cask_present else "install"
         verb = "reinstalling" if action == "reinstall" else "installing"
         note(f"Agent 2 · {verb} {token} with Homebrew", "Agent 2 · Applying")
-        result = run_command([brew, action, "--cask", token], timeout=600)
-        if result.get("ok") and not _cask_app_missing(root, token):
+        _wait_for_install(token, "Homebrew")
+        result = run_install([brew, action, "--cask", token])
+        if macos_application(token).get("installed"):
             message = f"Installed {token} with Homebrew."
             return _done(True, message, _brew_lines(result) or [message], verified=True)
-        detail = _command_text(result) or "Homebrew did not install it."
-        if _cask_app_missing(root, token):
-            detail = f"Homebrew left {token} without its application. {detail}".strip()
-        return _done(False, f"{token} was not installed. {detail}", [detail])
+        return _install_incomplete(token, result)
     note(f"Agent 2 · installing {token} with Homebrew", "Agent 2 · Applying")
-    result = run_command([brew, "install", token], timeout=600)
-    if result.get("ok"):
+    _wait_for_install(token, "Homebrew")
+    result = run_install([brew, "install", token])
+    if _formula_on_disk(brew, token):
         message = f"Installed {token} with Homebrew."
         return _done(True, message, _brew_lines(result) or [message], verified=True)
-    detail = _command_text(result) or "Homebrew did not install it."
-    return _done(False, f"{token} was not installed. {detail}", [detail])
+    return _install_incomplete(token, result)
 
 
 def _caskroom_root(brew: str) -> Path:
@@ -420,14 +673,66 @@ def _caskroom_root(brew: str) -> Path:
 
 
 def _cask_app_missing(root: Path, token: str) -> bool:
-    """True when this cask's application link does not point at a real app."""
+    """True when the Caskroom has this cask and the .app is not on disk.
+
+    A .pkg with no application is missing. A Caskroom folder is not the application.
+    """
     folder = root / token
     if not folder.is_dir():
         return False
-    apps = [path for path in folder.rglob("*") if path.name.endswith(".app")]
-    if not apps:
+    return not bool(macos_application(token).get("installed"))
+
+
+def _formula_on_disk(brew: str, token: str) -> bool:
+    """True when Homebrew's prefix contains this formula's program."""
+    result = run_command([brew, "--prefix"], timeout=15, quiet=True)
+    lines = [line.strip() for line in str(result.get("stdout") or "").splitlines() if line.strip()]
+    if not result.get("ok") or not lines:
         return False
-    return any(not path.exists() for path in apps)
+    prefix = Path(lines[-1])
+    return any((prefix / folder / token).exists() for folder in ("bin", "sbin"))
+
+
+def _wait_for_install(token: str, manager: str) -> None:
+    """The installer is open. The case stays in progress until it exits."""
+    note(f"Agent 2 · waiting while {manager} installs {token}", "Agent 2 · Applying")
+
+
+def _approval_declined(detail: str) -> bool:
+    text = detail.lower()
+    phrases = (
+        "not approved",
+        "declined",
+        "dismissed",
+        "cancelled",
+        "canceled",
+        "authentication failure",
+        "authentication cancelled",
+        "authentication canceled",
+        "a password is required",
+        "password is required",
+        "no password was provided",
+        "sorry, try again",
+        "not authorized",
+        "authorization failed",
+        "authorization cancelled",
+        "authorization canceled",
+        "permission denied",
+        "user refused",
+        "user cancelled",
+        "user canceled",
+    )
+    return any(phrase in text for phrase in phrases)
+
+
+def _install_incomplete(token: str, result: dict[str, Any]) -> dict[str, Any]:
+    """The installer exited and the application is still missing."""
+    if _approval_declined(_command_text(result)):
+        reason = "The install was not approved."
+    else:
+        reason = "The package was downloaded and the application was not installed."
+    message = f"{token} was not installed. {reason}"
+    return _done(False, message, [message], verified=False)
 
 
 def _brew_lines(result: dict[str, Any]) -> list[str]:
@@ -451,32 +756,27 @@ def _install_windows(token: str) -> dict[str, Any]:
     if not tools:
         return _done(False, "winget, Chocolatey, and Scoop are not installed, so nothing was installed.", [])
     listed = _windows_manager(token)[0]
-    state = _windows_program_state(token)
-    if state == "present" or (listed and state == "unknown"):
+    state = windows_program_state(token)
+    if state == "present":
         who = listed or "Windows"
         return _done(True, f"{token} is already installed with {who}.", [f"{token} is already installed."], verified=True)
-    force = listed if listed and state in {"broken", "absent"} else None
+    force = listed if listed and state != "present" else None
     chosen = [item for item in tools if item[0] == force] if force else tools
     errors: list[str] = []
+    last: dict[str, Any] = {}
     for manager, tool in chosen or tools:
         command = _windows_install_argv(tool, manager, token, force=manager == force)
         verb = "reinstalling" if manager == force else "installing"
         note(f"Agent 2 · {verb} {token} with {manager}", "Agent 2 · Applying")
-        result = run_command(command, timeout=600)
-        state = _windows_program_state(token)
-        stale_missing = manager == force and state == "absent"
-        if result.get("ok") and state != "broken" and not stale_missing:
+        _wait_for_install(token, manager)
+        last = run_install(command)
+        if windows_program_state(token) == "present":
             message = f"Installed {token} with {manager}."
-            return _done(True, message, _brew_lines(result) or [message], verified=True)
-        if state == "broken" or stale_missing:
-            detail = f"{manager} left {token} without its program files."
-        else:
-            detail = _command_text(result) or f"{manager} did not install it."
-        errors.append(detail)
+            return _done(True, message, _brew_lines(last) or [message], verified=True)
+        errors.append(_command_text(last) or f"{manager} did not install it.")
         if force:
             break
-    detail = errors[-1] if errors else "No package manager installed it."
-    return _done(False, f"{token} was not installed. {detail}", errors[-8:] or [detail], verified=False)
+    return _install_incomplete(token, last)
 
 
 def _windows_tools() -> list[tuple[str, str]]:
@@ -491,7 +791,8 @@ def _windows_tools() -> list[tuple[str, str]]:
 def _windows_install_argv(tool: str, manager: str, token: str, force: bool) -> list[str]:
     package = token.casefold()
     if manager == "winget":
-        command = [tool, "install", "--name", token, "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"]
+        # No silent flag. Windows may show User Account Control, and the user has to answer it.
+        command = [tool, "install", "--name", token, "--accept-package-agreements", "--accept-source-agreements"]
         if force:
             command.append("--force")
         return command
@@ -505,66 +806,11 @@ def _windows_install_argv(tool: str, manager: str, token: str, force: bool) -> l
     return [tool, "install", package]
 
 
-def _windows_program_roots() -> list[Path]:
-    roots: list[Path] = []
-    for key in ("ProgramFiles", "ProgramFiles(x86)"):
-        raw = os.environ.get(key, "").strip()
-        if raw and Path(raw).is_dir():
-            roots.append(Path(raw))
-    local = os.environ.get("LOCALAPPDATA", "").strip()
-    if local:
-        base = Path(local)
-        for extra in (base / "Programs", base / "Microsoft" / "WinGet" / "Packages", base):
-            if extra.is_dir() and extra not in roots:
-                roots.append(extra)
-    return roots
-
-
-def _windows_program_state(token: str) -> str:
-    """'present', 'broken', 'absent', or 'unknown' when Program Files cannot be seen."""
-    roots = _windows_program_roots()
-    if not roots:
-        return "unknown"
-    needle = token.casefold()
-    found_dir = False
-    for root in roots:
-        try:
-            children = list(root.iterdir())
-        except OSError:
-            continue
-        for child in children:
-            if needle not in child.name.casefold():
-                continue
-            if _dir_has_program(child):
-                return "present"
-            found_dir = True
-    return "broken" if found_dir else "absent"
-
-
-def _dir_has_program(path: Path) -> bool:
-    suffixes = {".exe", ".bat", ".cmd", ".com"}
-    if path.is_symlink() or path.is_file():
-        return path.exists() and path.suffix.casefold() in suffixes
-    if not path.is_dir():
-        return False
-    try:
-        candidates = list(path.glob("*"))
-    except OSError:
-        return False
-    for child in list(candidates):
-        if child.is_dir():
-            try:
-                candidates.extend(child.glob("*"))
-            except OSError:
-                continue
-    return any(item.suffix.casefold() in suffixes and item.exists() for item in candidates)
-
-
 def _install_linux(token: str) -> dict[str, Any]:
     """Flatpak for one account, then snap or the distribution package manager.
 
-    Homebrew is not used. A listed package whose files are gone is installed
-    again, and success requires those files to be present afterwards.
+    Homebrew is not used. A package record is not the program. apt, dnf,
+    pacman, and snap run through pkexec so polkit can ask. sudo is not used.
     """
     errors: list[str] = []
     flatpak = shutil.which("flatpak")
@@ -575,22 +821,20 @@ def _install_linux(token: str) -> dict[str, Any]:
                 return result
             errors.append(str(result.get("message") or "Flatpak did not install it."))
     snap = shutil.which("snap")
-    tool = _linux_package_tool()
-    privileged = _sudo_ready() if snap or tool else False
-    if snap and privileged:
+    if snap:
         result = _install_snap(snap, token)
-        if result is not None and result.get("ok"):
+        if result.get("ok"):
             return result
-        if result is not None:
-            errors.append(str(result.get("message") or "snap did not install it."))
-    if tool and privileged:
+        errors.append(str(result.get("message") or "snap did not install it."))
+    tool = _linux_package_tool()
+    if tool:
         result = _install_distro(tool[0], token)
         if result.get("ok"):
             return result
         errors.append(str(result.get("message") or f"{tool[0]} did not install it."))
     if errors:
         return _done(False, errors[-1], errors[-8:], verified=False)
-    return _done(False, "No package manager that can install without a password prompt was found, so nothing was installed.", [])
+    return _done(False, "No package manager was found, so nothing was installed.", [])
 
 
 def _install_flatpak(flatpak: str, token: str) -> dict[str, Any] | None:
@@ -603,23 +847,17 @@ def _install_flatpak(flatpak: str, token: str) -> dict[str, Any] | None:
     reinstall = listed and (location is None or not location.is_dir())
     verb = "reinstalling" if reinstall else "installing"
     note(f"Agent 2 · {verb} {token} with Flatpak", "Agent 2 · Applying")
+    _wait_for_install(token, "Flatpak")
     command = [flatpak, "install", "--user", "-y"]
     if reinstall:
         command.append("--reinstall")
     command.append(app_id)
     result = run_command(command, timeout=600)
     location = _flatpak_location(flatpak, app_id)
-    if location is not None and not location.is_dir():
-        detail = f"Flatpak left {token} without its application."
-        return _done(False, f"{token} was not installed. {detail}", [detail], verified=False)
-    if reinstall and (location is None or not location.is_dir()):
-        detail = f"Flatpak left {token} without its application."
-        return _done(False, f"{token} was not installed. {detail}", [detail], verified=False)
-    if result.get("ok"):
+    if location is not None and location.is_dir():
         message = f"Installed {token} with Flatpak."
         return _done(True, message, _brew_lines(result) or [message], verified=True)
-    detail = _command_text(result) or "Flatpak did not install it."
-    return _done(False, f"{token} was not installed. {detail}", [detail])
+    return _install_incomplete(token, result)
 
 
 def _flatpak_choice(flatpak: str, token: str) -> tuple[str | None, bool]:
@@ -677,25 +915,22 @@ def _install_snap(snap: str, token: str) -> dict[str, Any]:
             if parts and parts[0].casefold() == package:
                 known = True
                 break
-    if known and _snap_installed(package):
+    if _snap_installed(package) and not _snap_broken(package):
         return _done(True, f"{token} is already installed with snap.", [f"{package} is already installed."], verified=True)
     reinstall = known and not _snap_installed(package)
     if reinstall:
         note(f"Agent 2 · reinstalling {token} with snap", "Agent 2 · Applying")
-        removed = run_command(["sudo", "-n", snap, "remove", package], timeout=600)
+        _wait_for_install(token, "snap")
+        removed = run_install([snap, "remove", package])
         if not removed.get("ok"):
-            detail = _command_text(removed) or "snap could not reinstall it."
-            return _done(False, f"{token} was not installed. {detail}", [detail])
+            return _install_incomplete(token, removed)
     note(f"Agent 2 · installing {token} with snap", "Agent 2 · Applying")
-    result = run_command(["sudo", "-n", snap, "install", package], timeout=600)
-    if _snap_broken(package) or (reinstall and not _snap_installed(package)):
-        detail = f"snap left {token} without its application."
-        return _done(False, f"{token} was not installed. {detail}", [detail], verified=False)
-    if result.get("ok"):
+    _wait_for_install(token, "snap")
+    result = run_install([snap, "install", package])
+    if _snap_installed(package) and not _snap_broken(package):
         message = f"Installed {token} with snap."
         return _done(True, message, _brew_lines(result) or [message], verified=True)
-    detail = _command_text(result) or "snap did not install it."
-    return _done(False, f"{token} was not installed. {detail}", [detail])
+    return _install_incomplete(token, result)
 
 
 def _snap_paths(package: str) -> tuple[Path, Path]:
@@ -730,21 +965,17 @@ def _install_distro(tool: str, token: str) -> dict[str, Any]:
     package = token.casefold()
     record = _distro_record(tool, package)
     present = _bin_present(package)
-    if record and present is not False:
+    if present is True and not _broken_bin(package):
         return _done(True, f"{token} is already installed with {tool}.", [f"{package} is already installed."], verified=True)
-    reinstall = bool(record and present is False)
+    reinstall = bool(record and present is not True)
     verb = "reinstalling" if reinstall else "installing"
     note(f"Agent 2 · {verb} {token} with {tool}", "Agent 2 · Applying")
-    result = run_command(_distro_command(tool, package, reinstall), timeout=600)
-    present = _bin_present(package)
-    if _broken_bin(package) or (reinstall and present is False):
-        detail = f"{tool} left {token} without its program files."
-        return _done(False, f"{token} was not installed. {detail}", [detail], verified=False)
-    if result.get("ok"):
+    _wait_for_install(token, tool)
+    result = run_install(_distro_command(tool, package, reinstall))
+    if _bin_present(package) is True and not _broken_bin(package):
         message = f"Installed {token} with {tool}."
         return _done(True, message, _brew_lines(result) or [message], verified=True)
-    detail = _command_text(result) or f"{tool} did not install it."
-    return _done(False, f"{token} was not installed. {detail}", [detail])
+    return _install_incomplete(token, result)
 
 
 def _distro_record(tool: str, package: str) -> bool:
@@ -765,16 +996,80 @@ def _distro_record(tool: str, package: str) -> bool:
 
 
 def _distro_command(tool: str, package: str, reinstall: bool) -> list[str]:
+    """The package command itself. pkexec opens the polkit dialog around it."""
     if tool == "dnf":
         action = "reinstall" if reinstall else "install"
-        return ["sudo", "-n", "dnf", action, "-y", package]
+        return ["dnf", action, "-y", package]
     if tool == "pacman":
-        return ["sudo", "-n", "pacman", "-S", "--noconfirm", package]
-    command = ["sudo", "-n", "apt-get", "install", "-y"]
+        return ["pacman", "-S", "--noconfirm", package]
+    command = ["apt-get", "install", "-y"]
     if reinstall:
         command.append("--reinstall")
     command.append(package)
     return command
+
+
+def run_install(command: list[str], timeout: int = 600) -> dict[str, Any]:
+    """Open one system approval dialog and wait until it closes.
+
+    macOS uses the Mac lock window, Windows uses User Account Control, and
+    Linux uses the polkit dialog. System Helper does not read or store the
+    password, and the panel is not a place to type it.
+    """
+    return run_command(_approval_argv(command), timeout=timeout)
+
+
+def _approval_argv(command: list[str]) -> list[str]:
+    system = platform.system()
+    if system == "Windows":
+        return _windows_runas_argv(command)
+    if system == "Linux":
+        if command and Path(str(command[0])).name == "pkexec":
+            return command
+        return ["pkexec", *command]
+    return _macos_admin_argv(command)
+
+
+def _macos_admin_argv(command: list[str]) -> list[str]:
+    askpass = _mac_askpass()
+    inner = " ".join(shlex.quote(part) for part in command)
+    shell = f"export SUDO_ASKPASS={shlex.quote(askpass)}; {inner}"
+    script = "do shell script " + _apple_string(shell) + " with administrator privileges"
+    return ["osascript", "-e", script]
+
+
+def _apple_string(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _mac_askpass() -> str:
+    """Homebrew's sudo uses the Mac lock window instead of printing Password:."""
+    path = DATA_DIR / "mac-askpass.sh"
+    script = """#!/bin/sh
+# Nested sudo from Homebrew. The Mac lock window is the only prompt.
+# This program does not read, store, or type a password.
+exec /usr/bin/osascript -e 'do shell script "true" with administrator privileges' >/dev/null
+"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file() or path.read_text(encoding="utf-8") != script:
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
+    return str(path)
+
+
+def _windows_runas_argv(command: list[str]) -> list[str]:
+    exe = str(command[0]).replace("'", "''")
+    arguments = ",".join("'" + str(part).replace("'", "''") + "'" for part in command[1:])
+    argument_list = f" -ArgumentList {arguments}" if arguments else ""
+    script = (
+        "$ErrorActionPreference='Stop'; "
+        "try { "
+        f"$p = Start-Process -FilePath '{exe}'{argument_list} -Verb RunAs -Wait -PassThru; "
+        "if ($null -eq $p) { exit 1 }; "
+        "exit $p.ExitCode "
+        "} catch { Write-Output $_.Exception.Message; exit 1 }"
+    )
+    return ["powershell", "-NoProfile", "-Command", script]
 
 
 def _bin_dirs() -> list[Path]:
@@ -1023,67 +1318,215 @@ def _library_root(case: dict) -> Path:
     return Path.home() / "Library"
 
 
-def _matching_apps(case: dict, name: str) -> list[Path]:
-    """Find app bundles and product folders whose name contains the target.
+def suggestion_roots() -> list[Path]:
+    """Install folders a person can open. Package listings are not included."""
+    system = platform.system()
+    if system == "Windows":
+        return windows_program_roots()
+    if system == "Linux":
+        home = Path.home()
+        return [Path("/opt"), home / ".local" / "opt", home / "Applications"]
+    return macos_app_roots()
 
-    Adobe and some other vendors install a product folder (for example
-    `/Applications/Adobe Illustrator 2026/`) that holds the real `.app`.
-    Removing the whole folder is the uninstall in that case.
+
+def matching_products(query: str, roots: list | None = None) -> list[str]:
+    """Visible products whose names match. A helper inside an app is not one of them.
+
+    A folder named only with a vendor word is not a product. The products inside
+    it are. The search does not ask a model, and it does not remove anything.
     """
-    wanted = name.casefold().strip()
+    wanted = " ".join(str(query or "").split()).strip()
     if not wanted:
+        return []
+    chosen = [Path(str(item)) for item in roots] if roots is not None else suggestion_roots()
+    vendor_query = wanted.casefold() in VENDOR_NAMES
+    matches: list[Path] = []
+    for root in chosen:
+        if not root.is_dir():
+            continue
+        for path, _depth in walk_install_entries(root):
+            if path.is_symlink() or not _visible_product(path):
+                continue
+            label = _product_label(path)
+            if not label or label.casefold() in BLOCKED_NAMES:
+                continue
+            if name_contains(label, wanted):
+                matches.append(path)
+            if vendor_query and path.is_dir() and path.name.casefold() in VENDOR_NAMES and name_contains(path.name, wanted):
+                matches.extend(_vendor_children(path))
+    selected: list[Path] = []
+    seen_paths: set[str] = set()
+    for path in matches:
+        key = str(path)
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        if path.name.casefold() in VENDOR_NAMES:
+            continue
+        if _buried_in_product(path, matches):
+            continue
+        selected.append(path)
+    names: list[str] = []
+    seen_names: set[str] = set()
+    for path in selected:
+        label = _product_label(path)
+        key = label.casefold()
+        if not label or key in seen_names or key in VENDOR_NAMES or key in BLOCKED_NAMES:
+            continue
+        seen_names.add(key)
+        names.append(label)
+    return sorted(names, key=str.casefold)
+
+
+def product_present(name: str, roots: list | None = None) -> bool:
+    """True when that confirmed product is still on disk."""
+    if program_status(name, roots=roots).get("installed"):
+        return True
+    if not roots:
+        return False
+    return any(names_match(item, name) for item in matching_products(name, roots))
+
+
+def _join_names(names: list[str]) -> str:
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]}"
+    return ", ".join(names[:-1]) + ", and " + names[-1]
+
+
+def _product_label(path: Path) -> str:
+    name = path.name
+    lowered = name.casefold()
+    if lowered.endswith(".app"):
+        return name[:-4]
+    for suffix in (".appimage", ".exe", ".bat", ".cmd", ".com", ".bin", ".run"):
+        if lowered.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _visible_product(path: Path) -> bool:
+    if path.is_dir():
+        return True
+    if not path.is_file():
+        return False
+    suffix = path.suffix.casefold()
+    if suffix in {".exe", ".bat", ".cmd", ".com", ".appimage", ".bin", ".run"}:
+        return True
+    return suffix == ""
+
+
+def _vendor_children(path: Path) -> list[Path]:
+    """Products sitting in a vendor folder. A helper inside one of them is not included."""
+    children: list[Path] = []
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return []
+    for child in entries:
+        if child.is_symlink():
+            continue
+        label = _product_label(child)
+        if not label or label.casefold() in BLOCKED_NAMES or label.casefold() in VENDOR_NAMES:
+            continue
+        if child.is_dir() or _visible_product(child):
+            children.append(child)
+    return children
+
+
+def _buried_in_product(path: Path, matches: list[Path]) -> bool:
+    """True when this path sits inside a product the user can already see."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    for other in matches:
+        if other == path:
+            continue
+        if other.name.casefold() in VENDOR_NAMES:
+            continue
+        try:
+            parent = other.resolve()
+        except OSError:
+            continue
+        if parent == resolved:
+            continue
+        if parent in resolved.parents:
+            return True
+    return False
+
+
+def _named_folders(root: Path, name: str) -> list[Path]:
+    """A product folder with this name, even when it has no program file inside."""
+    if not root.is_dir() or name.casefold() in VENDOR_NAMES or name.casefold() in BLOCKED_NAMES:
+        return []
+    found: list[Path] = []
+    for path, _depth in walk_install_entries(root):
+        if path.is_symlink() or not path.is_dir():
+            continue
+        label = path.name[:-4] if path.name.casefold().endswith(".app") else path.name
+        if label.casefold() in BLOCKED_NAMES or label.casefold() in VENDOR_NAMES:
+            continue
+        if names_match(label, name):
+            found.append(path)
+    return found
+
+
+def _keep_outer(paths: list[Path]) -> list[Path]:
+    """Keep the product folder. Do not also remove a program nested inside it."""
+    unique = sorted(set(paths), key=lambda item: str(item).casefold())
+    outer: list[Path] = []
+    resolved = []
+    for path in unique:
+        try:
+            resolved.append((path, path.resolve()))
+        except OSError:
+            resolved.append((path, path))
+    for path, current in resolved:
+        if any(other != current and other in current.parents for _item, other in resolved):
+            continue
+        outer.append(path)
+    return outer[:12]
+
+
+def _matching_apps(case: dict, name: str) -> list[Path]:
+    """Find the app, or the product folder that contains a nested app.
+
+    `/Applications/Utilities/Adobe Creative Cloud/ACC/Creative Cloud.app`
+    selects `Adobe Creative Cloud`, not a parent named only `Adobe`.
+    """
+    if not name.casefold().strip():
         return []
     found: list[Path] = []
     for root in _app_roots(case):
-        if not root.is_dir():
-            continue
-        try:
-            children = list(root.iterdir())
-        except OSError:
-            continue
-        for path in children:
-            if path.is_symlink() or not path.is_dir():
+        for program in iter_programs(root, name, "Darwin"):
+            product = product_folder(root, program, name)
+            label = product.name[:-4] if product.name.casefold().endswith(".app") else product.name
+            if label.casefold() in BLOCKED_NAMES or label.casefold() in VENDOR_NAMES:
                 continue
-            if path.suffix.casefold() == ".app":
-                stem = path.name[:-4]
-            elif _is_product_folder(path):
-                stem = path.name
-            else:
-                continue
-            if stem.casefold() in BLOCKED_NAMES:
-                continue
-            if wanted in stem.casefold():
-                found.append(path)
-    return sorted(set(found))[:12]
+            found.append(product)
+        found.extend(_named_folders(root, name))
+    return _keep_outer(found)
 
 
-def _is_product_folder(path: Path) -> bool:
-    """A vendor folder that holds an app bundle or an Uninstall helper."""
-    try:
-        children = list(path.iterdir())
-    except OSError:
+def _is_product_folder(path: Path, name: str = "") -> bool:
+    """A folder whose matching app is within four levels, not only a direct child."""
+    if not path.is_dir():
         return False
-    return any(
-        child.name.casefold().endswith(".app") or child.name.casefold().startswith("uninstall")
-        for child in children
-    )
+    if name:
+        return bool(iter_programs(path, name, "Darwin"))
+    for child, _depth in walk_install_entries(path):
+        if child.name.casefold().endswith(".app") or child.name.casefold().startswith("uninstall"):
+            return True
+    return False
 
 
 def _apps_under(root: Path) -> list[Path]:
     found = []
-    root_resolved = root.resolve()
-    for path in root.rglob("*.app"):
-        if not path.is_dir() or path.is_symlink():
-            continue
-        try:
-            resolved = path.resolve()
-        except OSError:
-            continue
-        if root_resolved != resolved and root_resolved not in resolved.parents:
-            continue
-        if len(path.relative_to(root).parts) > 3:
-            continue
-        found.append(path)
+    for path, _depth in walk_install_entries(root):
+        if path.is_dir() and path.name.lower().endswith(".app"):
+            found.append(path)
     return found
 
 
@@ -1334,41 +1777,39 @@ def _windows_roots(case: dict) -> list[Path]:
 
 
 def _windows_installs(case: dict, name: str) -> list[Path]:
-    """Install folders and executables whose name contains the target."""
-    wanted = name.casefold().strip()
-    if not wanted:
+    """Install folders and executables, including a program nested under a vendor folder."""
+    if not name.casefold().strip():
         return []
     found: list[Path] = []
     for root in _windows_roots(case):
+        if not root.is_dir():
+            continue
+        for program in iter_programs(root, name, "Windows"):
+            product = product_folder(root, program, name)
+            if product.name.casefold() in BLOCKED_NAMES:
+                continue
+            found.append(product)
         try:
             children = list(root.iterdir())
         except OSError:
             continue
         for child in children:
-            if child.is_symlink():
+            if child.is_symlink() or not child.is_dir():
                 continue
-            label = child.stem if child.suffix.casefold() in {".exe", ".lnk"} else child.name
-            if label.casefold() in BLOCKED_NAMES or wanted not in label.casefold():
+            label = child.name
+            if label.casefold() in BLOCKED_NAMES or not name_contains(label, name):
                 continue
             # A folder the app left behind still counts when its program file is gone.
-            if child.is_dir() and not _has_executable(child) and not _label_matches(label, name):
-                continue
-            if child.is_file() and child.suffix.casefold() != ".exe":
-                continue
-            found.append(child)
-    return sorted(set(found))[:12]
+            if not _has_executable(child) and _label_matches(label, name):
+                found.append(child)
+        found.extend(_named_folders(root, name))
+    return _keep_outer(found)
 
 
 def _has_executable(folder: Path) -> bool:
-    try:
-        for path in folder.rglob("*.exe"):
-            try:
-                if len(path.relative_to(folder).parts) <= 2:
-                    return True
-            except ValueError:
-                continue
-    except OSError:
-        return False
+    for path, _depth in walk_install_entries(folder):
+        if path.is_file() and path.suffix.casefold() == ".exe":
+            return True
     return False
 
 
@@ -1629,12 +2070,22 @@ def _linux_app_roots(case: dict) -> list[Path]:
 
 
 def _linux_installs(case: dict, name: str) -> list[Path]:
-    """AppImages, launchers, and folders whose name contains the target."""
-    wanted = name.casefold().strip()
-    if not wanted:
+    """AppImages, launchers, and folders, including a program nested under a vendor folder."""
+    if not name.casefold().strip():
         return []
     found: list[Path] = []
     for root in _linux_app_roots(case):
+        if not root.is_dir():
+            continue
+        for program in iter_programs(root, name, "Linux"):
+            product = product_folder(root, program, name)
+            label = product.name
+            for suffix in (".AppImage", ".appimage"):
+                if label.endswith(suffix):
+                    label = label[: -len(suffix)]
+            if label.casefold() in BLOCKED_NAMES:
+                continue
+            found.append(product)
         try:
             children = list(root.iterdir())
         except OSError:
@@ -1646,7 +2097,7 @@ def _linux_installs(case: dict, name: str) -> list[Path]:
             for suffix in (".AppImage", ".appimage"):
                 if label.endswith(suffix):
                     label = label[: -len(suffix)]
-            if label.casefold() in BLOCKED_NAMES or wanted not in label.casefold():
+            if label.casefold() in BLOCKED_NAMES or not name_contains(label, name):
                 continue
             try:
                 empty = child.is_dir() and not any(child.iterdir())
@@ -1654,8 +2105,11 @@ def _linux_installs(case: dict, name: str) -> list[Path]:
                 empty = False
             if empty and not _label_matches(label, name):
                 continue
+            if child.is_dir() and not _label_matches(label, name) and not iter_programs(child, name, "Linux"):
+                continue
             found.append(child)
-    return sorted(set(found))[:12]
+        found.extend(_named_folders(root, name))
+    return _keep_outer(found)
 
 
 def _linux_desktop_entries(case: dict, name: str) -> list[Path]:

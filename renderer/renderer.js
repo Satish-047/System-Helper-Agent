@@ -17,6 +17,8 @@ const modelSwitch = document.querySelector("#model-switch");
 let modelState = null;
 let activityTimer = null;
 let activityMark = null;
+let caseWatch = false;
+let workGeneration = 0;
 const popup = document.querySelector("#popup");
 const popupForm = document.querySelector("#popup-form");
 const popupTitle = document.querySelector("#popup-title");
@@ -33,7 +35,7 @@ const state = {
   returnScreen: "cases",
   active: null,
   busy: false,
-  activity: { phase: "Thinking", lines: [], terminal: [] },
+  activity: { phase: "Thinking", lines: [], terminal: [], caseId: null },
   notices: [],
   messages: [],
 };
@@ -99,8 +101,8 @@ function pill(status) {
 }
 
 function placeActivity() {
-  const preview = document.querySelector("#view [data-activity-term]");
-  loader.hidden = !state.busy || Boolean(preview);
+  const mounted = document.querySelector(".bubble.loading [data-activity-term], .case-actions [data-activity-term]");
+  loader.hidden = !state.busy || Boolean(mounted);
 }
 
 function activityView() {
@@ -117,39 +119,122 @@ function activityView() {
   const term = document.createElement("div");
   term.className = "agent-terminal";
   term.dataset.activityTerm = "true";
-  wrap.append(row, term);
+  wrap.append(row, term, stopControl());
   return wrap;
+}
+
+function stopControl() {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "danger stop-task";
+  button.textContent = "Stop";
+  button.title = "Cancel";
+  button.setAttribute("aria-label", "Terminate");
+  button.dataset.stop = "true";
+  return button;
+}
+
+function runningCaseId() {
+  if (state.activity && state.activity.caseId) {
+    return state.activity.caseId;
+  }
+  if (state.screen === "case" && state.active && state.active.id && (state.busy || caseWatch)) {
+    return state.active.id;
+  }
+  return null;
+}
+
+function startWork() {
+  workGeneration += 1;
+  return workGeneration;
+}
+
+function finishWork(generation, apply) {
+  if (generation !== workGeneration) {
+    return;
+  }
+  workGeneration += 1;
+  caseWatch = false;
+  state.messages = state.messages.filter((message) => !message.loading);
+  endWork();
+  apply();
+}
+
+function termRow(text, cursor) {
+  let kind = "out";
+  if (text.startsWith("> ")) {
+    kind = "cmd";
+  } else if (text.startsWith("! ")) {
+    kind = "err";
+  }
+  const line = document.createElement("div");
+  line.className = `term-line ${kind}`;
+  line.dataset.text = text;
+  line.textContent = text;
+  if (cursor) {
+    const caret = document.createElement("span");
+    caret.className = "term-cursor";
+    line.append(caret);
+  }
+  return line;
+}
+
+function watchTerminalScroll(term) {
+  if (term.dataset.bound) {
+    return;
+  }
+  term.dataset.bound = "true";
+  term.dataset.pinned = "true";
+  term.addEventListener("scroll", () => {
+    if (term.dataset.autoscroll === "true") {
+      return;
+    }
+    const atBottom = pinnedToBottom(term.scrollTop, term.scrollHeight, term.clientHeight);
+    term.dataset.pinned = atBottom ? "true" : "false";
+  });
+}
+
+function paintTerminal(term, rows) {
+  watchTerminalScroll(term);
+  const existing = [...term.querySelectorAll(".term-line")];
+  const prefix = existing.length <= rows.length && existing.every((node, index) => node.dataset.text === rows[index]);
+  if (!prefix) {
+    term.replaceChildren();
+    rows.forEach((text, index) => term.append(termRow(text, index === rows.length - 1)));
+    term.dataset.pinned = "true";
+    term.dataset.autoscroll = "true";
+    term.scrollTop = term.scrollHeight;
+    term.dataset.autoscroll = "false";
+    return;
+  }
+  if (existing.length === rows.length) {
+    return;
+  }
+  const caret = term.querySelector(".term-cursor");
+  if (caret) {
+    caret.remove();
+  }
+  for (let index = existing.length; index < rows.length; index += 1) {
+    term.append(termRow(rows[index], index === rows.length - 1));
+  }
+  if (term.dataset.pinned !== "false") {
+    term.dataset.autoscroll = "true";
+    term.scrollTop = term.scrollHeight;
+    term.dataset.autoscroll = "false";
+  }
 }
 
 function paintActivity() {
   const phase = state.activity.phase || "Thinking";
-  // The panel follows the agent and the model. Command transcripts such as
-  // uname and memory_pressure stay off this list.
-  const lines = state.activity.lines || [];
+  const shown = activityLines(state.activity);
   for (const label of document.querySelectorAll("[data-activity-label]")) {
     label.textContent = phase;
   }
   for (const term of document.querySelectorAll("[data-activity-term]")) {
-    term.replaceChildren();
-    const shown = lines.length ? lines : [phase];
-    shown.forEach((text, index) => {
-      let kind = "out";
-      if (text.startsWith("$ ")) {
-        kind = "cmd";
-      } else if (text.startsWith("! ")) {
-        kind = "err";
-      }
-      const line = document.createElement("div");
-      line.className = `term-line ${kind}`;
-      line.textContent = text;
-      if (index === shown.length - 1) {
-        const cursor = document.createElement("span");
-        cursor.className = "term-cursor";
-        line.append(cursor);
-      }
-      term.append(line);
-    });
-    term.scrollTop = term.scrollHeight;
+    paintTerminal(term, shown);
+  }
+  for (const button of document.querySelectorAll("[data-stop]")) {
+    button.disabled = !runningCaseId();
   }
 }
 
@@ -160,19 +245,60 @@ function stopActivity() {
   }
 }
 
+function caseIsLive(item, job) {
+  if (job) {
+    return true;
+  }
+  const step = item && item.step;
+  return step === "resolving" || step === "investigating" || step === "testing";
+}
+
+function ensureActivityPoll() {
+  if (activityTimer) {
+    return;
+  }
+  activityTimer = setInterval(readActivity, 400);
+  readActivity();
+}
+
+function mountLivePanel() {
+  if (state.screen === "chat") {
+    if (!document.querySelector(".bubble.loading [data-activity-term]")) {
+      addMessage({ role: "assistant", loading: true });
+    }
+    return;
+  }
+  if (state.screen !== "case") {
+    return;
+  }
+  caseWatch = true;
+  const actions = document.querySelector(".case-actions");
+  if (actions && !actions.querySelector("[data-activity-term]")) {
+    actions.prepend(activityView());
+  }
+}
+
 async function readActivity() {
-  if (!state.busy) {
+  if (!state.busy && !caseWatch) {
     return;
   }
   try {
     const snap = await window.systemHelper.api("GET", "/activity");
+    if (!state.busy && !caseWatch) {
+      return;
+    }
     if (activityMark !== null && snap.generation === activityMark) {
       return;
     }
-    state.activity = { phase: snap.phase || "Thinking", lines: snap.lines || [], terminal: snap.terminal || [] };
+    state.activity = {
+      phase: snap.phase || "Thinking",
+      lines: snap.lines || [],
+      terminal: snap.terminal || [],
+      caseId: snap.caseId || state.activity.caseId || null,
+    };
     paintActivity();
   } catch (error) {
-    // The next poll tries again.
+    // The next poll tries again. A failed poll does not stop the panel.
   }
 }
 
@@ -180,7 +306,8 @@ async function beginWork() {
   state.busy = true;
   composer.querySelector("button").disabled = true;
   messageInput.disabled = true;
-  state.activity = { phase: "Thinking", lines: [], terminal: [] };
+  state.activity = { phase: "Thinking", lines: [], terminal: [], caseId: null };
+  mountLivePanel();
   paintActivity();
   placeActivity();
   try {
@@ -199,7 +326,9 @@ async function beginWork() {
 
 function endWork() {
   state.busy = false;
-  stopActivity();
+  if (!caseWatch) {
+    stopActivity();
+  }
   composer.querySelector("button").disabled = false;
   messageInput.disabled = false;
   placeActivity();
@@ -223,6 +352,12 @@ function updateChrome() {
 }
 
 function setScreen(screen) {
+  if (screen !== "case") {
+    caseWatch = false;
+    if (!state.busy) {
+      stopActivity();
+    }
+  }
   state.screen = screen;
   if (screen === "cases" || screen === "history") {
     state.returnScreen = screen;
@@ -277,9 +412,6 @@ function showChat() {
       image.alt = "Repair proof";
       image.src = message.image;
       bubble.append(image);
-    }
-    if (message.live) {
-      bubble.append(activityView());
     }
     if (message.actions) {
       const actions = document.createElement("div");
@@ -398,6 +530,9 @@ function followUp(item, job, record) {
       actions: [{ label: "I completed this step", onClick: hardwareDone }],
     };
   }
+  if (item.outcome && item.outcome.startsWith("Stopped.") && item.step !== "closed") {
+    return { status: item.status, text: item.outcome };
+  }
   if (job && job.task === "test") {
     const attempt = item.returnCount ? ` This is return ${item.returnCount} of 2.` : "";
     const repair = latestRepair(record);
@@ -498,6 +633,7 @@ function pushNotice(caseId, title, body) {
 }
 
 async function continueInvestigation(text) {
+  const generation = startWork();
   addMessage({ role: "user", text });
   addMessage({ role: "assistant", loading: true });
   await beginWork();
@@ -506,33 +642,57 @@ async function continueInvestigation(text) {
       event: "correction",
       text,
     });
-    const item = remember(result.case);
-    state.messages = state.messages.filter((message) => !message.loading);
-    endWork();
-    present(item, result.job, result);
-    pushNotice(item.id, `Case ${item.id} needs review`, item.title);
+    finishWork(generation, () => {
+      const item = remember(result.case);
+      present(item, result.job, result);
+      pushNotice(item.id, `Case ${item.id} needs review`, item.title);
+    });
   } catch (error) {
-    state.messages = state.messages.filter((message) => !message.loading);
-    endWork();
-    saveError(error);
+    finishWork(generation, () => saveError(error));
   }
 }
 
 async function startCase(report) {
+  const generation = startWork();
   addMessage({ role: "user", text: report });
   addMessage({ role: "assistant", loading: true });
   await beginWork();
   try {
     const result = await window.systemHelper.api("POST", "/orchestrator/open", { report });
-    const item = remember(result.case);
-    state.messages = state.messages.filter((message) => !message.loading);
-    endWork();
-    present(item, result.job, result);
-    pushNotice(item.id, `Case ${item.id} needs review`, item.title);
+    finishWork(generation, () => {
+      const item = remember(result.case);
+      present(item, result.job, result);
+      pushNotice(item.id, `Case ${item.id} needs review`, item.title);
+    });
   } catch (error) {
-    state.messages = state.messages.filter((message) => !message.loading);
-    endWork();
-    saveError(error);
+    finishWork(generation, () => saveError(error));
+  }
+}
+
+async function stopTask() {
+  if (!state.busy && !caseWatch) {
+    return;
+  }
+  const generation = workGeneration;
+  const caseId = runningCaseId();
+  if (!caseId) {
+    return;
+  }
+  state.activity = {
+    phase: "Stopping",
+    lines: state.activity.lines || [],
+    terminal: state.activity.terminal || [],
+    caseId,
+  };
+  paintActivity();
+  try {
+    const result = await window.systemHelper.api("POST", `/orchestrator/cases/${caseId}/stop`);
+    finishWork(generation, () => {
+      const item = remember(result.case);
+      present(item, result.job, result);
+    });
+  } catch (error) {
+    finishWork(generation, () => saveError(error));
   }
 }
 
@@ -560,22 +720,17 @@ async function runUserEvent(event, extra) {
   if (!state.active || state.busy) {
     return;
   }
+  const generation = startWork();
   clearActions();
-  const hasPreview = Boolean(document.querySelector("#view [data-activity-term]"));
-  if (state.screen === "chat" && !hasPreview) {
-    addMessage({ role: "assistant", loading: true });
-  }
   await beginWork();
   try {
     const result = await sendEvent(event, extra);
-    state.messages = state.messages.filter((message) => !message.loading);
-    endWork();
-    present(result.item, result.job, result);
-    notifyFor(result.item, result.job);
+    finishWork(generation, () => {
+      present(result.item, result.job, result);
+      notifyFor(result.item, result.job);
+    });
   } catch (error) {
-    state.messages = state.messages.filter((message) => !message.loading);
-    endWork();
-    saveError(error);
+    finishWork(generation, () => saveError(error));
   }
 }
 
@@ -587,20 +742,19 @@ function openCorrection() {
     secondary: "Cancel",
     primary: "Send correction",
     async onPrimary(text) {
+      const generation = startWork();
       clearActions();
       addMessage({ role: "user", text });
       addMessage({ role: "assistant", loading: true });
       await beginWork();
       try {
         const result = await sendEvent("correction", { text });
-        state.messages = state.messages.filter((message) => !message.loading);
-        endWork();
-        present(result.item, result.job, result);
-        pushNotice(result.item.id, `Case ${result.item.id} needs review`, result.item.title);
+        finishWork(generation, () => {
+          present(result.item, result.job, result);
+          pushNotice(result.item.id, `Case ${result.item.id} needs review`, result.item.title);
+        });
       } catch (error) {
-        state.messages = state.messages.filter((message) => !message.loading);
-        endWork();
-        saveError(error);
+        finishWork(generation, () => saveError(error));
       }
     },
   });
@@ -722,6 +876,13 @@ async function showCase(id) {
   actions.append(remove);
   box.append(historyLabel, history, ticketLabel, tickets, actions);
   view.append(box);
+  if (state.busy || caseIsLive(item, null)) {
+    caseWatch = true;
+    actions.prepend(activityView());
+    ensureActivityPoll();
+    paintActivity();
+    placeActivity();
+  }
   try {
     const [entries, live] = await Promise.all([
       window.systemHelper.api("GET", `/history?caseId=${id}`),
@@ -734,22 +895,25 @@ async function showCase(id) {
     fillHistory(history, entries);
     fillTickets(tickets, live.jobs || [], live.messages || []);
     const follow = followUp(state.active, live.job, live);
-    if (follow && follow.live) {
-      actions.prepend(activityView());
-      if (!state.busy) {
-        try {
-          const snap = await window.systemHelper.api("GET", "/activity");
-          state.activity = {
-            phase: snap.phase || "Agent 3 · Retesting",
-            lines: snap.lines || [],
-            terminal: [],
-          };
-        } catch (error) {
-          state.activity = { phase: "Agent 3 · Retesting", lines: [], terminal: [] };
-        }
+    const watching = state.busy || caseIsLive(state.active, live.job);
+    const panel = actions.querySelector(".activity");
+    if (watching) {
+      caseWatch = true;
+      if (!panel) {
+        actions.prepend(activityView());
       }
+      ensureActivityPoll();
       paintActivity();
+    } else {
+      caseWatch = false;
+      if (panel) {
+        panel.remove();
+      }
+      if (!state.busy) {
+        stopActivity();
+      }
     }
+    placeActivity();
     if (follow && follow.actions) {
       const row = document.createElement("div");
       row.className = "actions";
@@ -964,6 +1128,11 @@ navBell.addEventListener("click", () => {
   }
 });
 document.addEventListener("click", (event) => {
+  if (event.target.closest("[data-stop]")) {
+    event.preventDefault();
+    stopTask();
+    return;
+  }
   if (!notices.hidden && !event.target.closest(".bell-wrap")) {
     notices.hidden = true;
   }

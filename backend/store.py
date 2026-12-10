@@ -99,6 +99,10 @@ CASE_COLUMNS = {
     "updated_at": "TEXT NOT NULL DEFAULT ''",
     "plan": "TEXT NOT NULL DEFAULT ''",
     "fallback_plan": "TEXT NOT NULL DEFAULT ''",
+    "program_name": "TEXT NOT NULL DEFAULT ''",
+    "program_version": "TEXT NOT NULL DEFAULT ''",
+    "program_source": "TEXT NOT NULL DEFAULT ''",
+    "program_names": "TEXT NOT NULL DEFAULT '[]'",
 }
 
 CASE_FIELDS = {
@@ -117,6 +121,9 @@ CASE_FIELDS = {
     "step": "step",
     "plan": "plan",
     "fallbackPlan": "fallback_plan",
+    "programName": "program_name",
+    "programVersion": "program_version",
+    "programSource": "program_source",
 }
 
 
@@ -267,6 +274,42 @@ def text_field(payload: dict, key: str, required: bool = False, limit: int = 400
     return value
 
 
+def stored_names(payload: dict) -> str:
+    """JSON list of confirmed program names. A missing field stores an empty list."""
+    if "programNames" not in payload or payload["programNames"] is None:
+        return "[]"
+    value = payload["programNames"]
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return "[]"
+        if text.startswith("["):
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError("programNames must be a list of text") from exc
+        else:
+            value = [text]
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError("programNames must be a list of text")
+    return json.dumps([item.strip() for item in value if item.strip()])
+
+
+def names_from_row(row: sqlite3.Row) -> list[str]:
+    if "program_names" not in row.keys():
+        return []
+    raw = row["program_names"] or ""
+    if not str(raw).strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item).strip() for item in parsed if str(item).strip()]
+
+
 def evidence_field(payload: dict) -> list[str] | None:
     if "evidence" not in payload or payload["evidence"] is None:
         return None
@@ -300,6 +343,10 @@ def case_from_row(row: sqlite3.Row) -> dict:
         "actionExecuted": bool(row["action_executed"]) if "action_executed" in row.keys() else True,
         "plan": row["plan"] if "plan" in row.keys() else "",
         "fallbackPlan": row["fallback_plan"] if "fallback_plan" in row.keys() else "",
+        "programName": row["program_name"] if "program_name" in row.keys() else "",
+        "programVersion": row["program_version"] if "program_version" in row.keys() else "",
+        "programSource": row["program_source"] if "program_source" in row.keys() else "",
+        "programNames": names_from_row(row),
     }
 
 
@@ -355,6 +402,10 @@ def create_case(connection: sqlite3.Connection, payload: dict) -> dict:
         "action_executed": 1 if payload.get("actionExecuted", True) else 0,
         "plan": text_field(payload, "plan") or "",
         "fallback_plan": text_field(payload, "fallbackPlan") or "",
+        "program_name": text_field(payload, "programName") or "",
+        "program_version": text_field(payload, "programVersion") or "",
+        "program_source": text_field(payload, "programSource") or "",
+        "program_names": stored_names(payload),
         "created_at": created,
         "updated_at": created,
     }
@@ -395,6 +446,9 @@ def update_case(connection: sqlite3.Connection, case_id: int, payload: dict) -> 
     if "actionExecuted" in payload:
         assignments.append("action_executed = ?")
         values.append(1 if payload.get("actionExecuted") else 0)
+    if "programNames" in payload:
+        assignments.append("program_names = ?")
+        values.append(stored_names(payload))
     evidence = evidence_field(payload)
     if evidence is not None:
         assignments.append("evidence_json = ?")
@@ -443,13 +497,73 @@ def add_history(
     return get_history(connection, cursor.lastrowid)
 
 
+# Words that appear in almost every install or uninstall. They do not identify a case.
+_GENERIC_WORDS = {
+    "install",
+    "installed",
+    "installing",
+    "uninstall",
+    "uninstalled",
+    "remove",
+    "removed",
+    "removing",
+    "previous",
+    "logs",
+    "earlier",
+    "case",
+    "this",
+    "that",
+    "with",
+    "from",
+    "computer",
+    "program",
+    "application",
+    "version",
+    "source",
+    "please",
+    "want",
+    "need",
+    "help",
+}
+
+
+def _case_words(report: str) -> list[str]:
+    words = []
+    for word in str(report).split():
+        cleaned = word.strip(".,?!:;\"'").lower()
+        if len(cleaned) > 3 and cleaned not in _GENERIC_WORDS:
+            words.append(cleaned)
+        if len(words) == 8:
+            break
+    return words
+
+
+def _stored_case_text(report: object, summary: object, outcome: object) -> str:
+    """The part of a saved case that describes that case, without a copied log chain."""
+    parts = []
+    for value in (report, summary, outcome):
+        text = str(value or "")
+        lowered = text.lower()
+        cut = len(text)
+        for marker in ("previous logs", "earlier case"):
+            index = lowered.find(marker)
+            if index != -1:
+                cut = min(cut, index)
+        parts.append(text[:cut])
+    return " ".join(parts).lower()
+
+
 def case_context(connection: sqlite3.Connection, case_id: int, report: str) -> dict:
-    """Earlier lines for this case, and a few older cases that share the report's words."""
+    """Earlier lines for this case, and older cases that share a specific word.
+
+    A word such as install or remove is not enough. A saved summary that
+    already contains a previous-log chain is not matched on that chain.
+    """
     history = [
         item for item in list_history(connection, case_id)
         if item.get("event") not in {"Case opened", "Job queued"}
     ]
-    words = [word.strip(".,?!").lower() for word in str(report).split() if len(word) > 3][:8]
+    words = _case_words(report)
     related = []
     if words:
         rows = connection.execute(
@@ -457,7 +571,7 @@ def case_context(connection: sqlite3.Connection, case_id: int, report: str) -> d
             (case_id,),
         ).fetchall()
         for row in rows:
-            blob = f"{row['report']} {row['summary']} {row['outcome']}".lower()
+            blob = _stored_case_text(row["report"], row["summary"], row["outcome"])
             if not any(word in blob for word in words):
                 continue
             related.append({

@@ -97,6 +97,14 @@ def _handoff(sender: str, result: dict) -> dict:
             "action": str(result.get("action") or ""),
             "actionDetail": str(result.get("actionDetail") or ""),
             "advice": str(result.get("advice") or ""),
+            "programName": str(result.get("programName") or ""),
+            "programVersion": str(result.get("programVersion") or ""),
+            "programSource": str(result.get("programSource") or ""),
+            "programNames": [
+                str(item).strip()
+                for item in (result.get("programNames") or [])
+                if str(item).strip()
+            ][:12],
             "logs": [str(item) for item in (result.get("logs") or [])][:8],
             "awaitingConfirmation": True,
         }
@@ -117,6 +125,7 @@ def _handoff(sender: str, result: dict) -> dict:
         "summary": str(evidence),
         "passed": bool(result.get("passed")),
         "suitable": result.get("suitable", True),
+        "failedCheck": str(result.get("failedCheck") or ""),
         "awaitingConfirmation": False,
     }
 

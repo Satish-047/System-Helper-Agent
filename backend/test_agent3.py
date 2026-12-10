@@ -23,8 +23,11 @@ class FakeClient:
 class ScriptedClient:
     def __init__(self, replies):
         self.replies = list(replies)
+        self.tools = None
 
     def chat(self, messages, tools=None, temperature=0.2, max_tokens=700):
+        if self.tools is None:
+            self.tools = tools
         text, tool_calls = self.replies.pop(0)
         return AIResponse(text=text, tool_calls=tool_calls)
 
@@ -40,30 +43,16 @@ def kernel_findings(case):
     }
 
 
-CLEAR = {"ok": True, "issues": [], "summary": "Nothing to report."}
-
-
 class Agent3Tests(unittest.TestCase):
-    def setUp(self):
-        self.machine = patch("agent3.check_machine", return_value=CLEAR)
-        self.software = patch("agent3.check_software", return_value=CLEAR)
-        self.kernel = patch("agent3.check_kernel", return_value=CLEAR)
-        self.machine.start()
-        self.software.start()
-        self.kernel.start()
-
-    def tearDown(self):
-        self.kernel.stop()
-        self.software.stop()
-        self.machine.stop()
-
-    def test_reported_result_is_kept_when_the_model_is_absent(self):
-        failed = verify({"report": "The app will not open", "pendingTask": "test"}, passed=False, client=None)
-        passed = verify({"report": "The app will not open", "pendingTask": "test"}, passed=True, client=None)
+    def test_a_missing_self_test_fails_even_when_the_user_says_it_is_gone(self):
+        failed = verify({"report": "The app will not open", "action": "Test action", "pendingTask": "test"}, passed=False, client=None)
+        gone = verify({"report": "The app will not open", "action": "Test action", "pendingTask": "test"}, passed=True, client=None)
         self.assertFalse(failed["passed"])
+        self.assertEqual(failed["failedCheck"], "the original symptom still present")
         self.assertTrue(failed["fallback"])
-        self.assertTrue(passed["passed"])
-        self.assertTrue(passed["suitable"])
+        self.assertFalse(gone["passed"])
+        self.assertIn("no self-test", gone["summary"])
+        self.assertTrue(gone["fallback"])
 
     def test_user_saying_the_problem_remains_overrides_the_model(self):
         client = FakeClient('{"passed": true, "suitable": true, "summary": "It looks fine.", "evidence": []}')
@@ -85,22 +74,59 @@ class Agent3Tests(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertIn("self-test failed", result["summary"])
 
-    def test_retest_shows_a_live_preview_of_each_check(self):
+    def test_retest_does_not_run_a_full_diagnosis(self):
         from activity import reset, snapshot
 
         reset("Agent 3 · Retesting")
         client = FakeClient('{"passed": true, "suitable": true, "summary": "It looks fine.", "evidence": []}')
-        verify({"report": "The app will not open", "pendingTask": "test"}, passed=True, client=client)
+        verify({
+            "report": "The app will not open",
+            "action": "Test action",
+            "pendingTask": "test",
+            "selfTest": {"ok": True},
+        }, passed=True, client=client)
         lines = snapshot()["lines"]
         self.assertTrue(any("the model is thinking through the retest" in line for line in lines))
-        self.assertTrue(any("Nothing to report." in line for line in lines))
+        self.assertFalse(any("checking disk, memory, load, and network" in line for line in lines))
         self.assertFalse(any(line.startswith("$ ") or "memory_pressure" in line for line in lines))
 
-    def test_model_can_fail_a_retest_the_user_thought_passed(self):
-        client = FakeClient('{"passed": false, "suitable": true, "summary": "The crash is still there.", "evidence": ["crash report remains"]}')
-        result = verify({"report": "The app will not open", "pendingTask": "test"}, passed=True, client=client)
-        self.assertFalse(result["passed"])
-        self.assertIn("crash", result["evidence"])
+    def test_user_saying_the_problem_is_gone_fails_when_the_version_or_source_is_wrong(self):
+        client = FakeClient('{"passed": true, "suitable": true, "summary": "It looks fine.", "evidence": ["unrelated crash"]}')
+        case = {
+            "report": "Install Spotify",
+            "action": "Install Spotify",
+            "programName": "Spotify",
+            "programVersion": "1.2.3",
+            "programSource": "Homebrew",
+            "pendingTask": "test",
+            "selfTest": {"ok": True},
+        }
+        wrong_version = {
+            "ok": True,
+            "installed": True,
+            "version": "9.9.9",
+            "source": "Homebrew",
+            "availableVersion": "9.9.9",
+            "availableSource": "Homebrew",
+        }
+        wrong_source = {
+            "ok": True,
+            "installed": True,
+            "version": "1.2.3",
+            "source": "Applications",
+            "availableVersion": "1.2.3",
+            "availableSource": "Applications",
+        }
+        with patch("agent3.program_status", return_value=wrong_version):
+            version = verify(case, passed=True, client=client)
+        self.assertFalse(version["passed"])
+        self.assertEqual(version["failedCheck"], "wrong version")
+        self.assertNotIn("unrelated crash", version["summary"])
+        client = FakeClient('{"passed": true, "suitable": true, "summary": "It looks fine.", "evidence": []}')
+        with patch("agent3.program_status", return_value=wrong_source):
+            source = verify(case, passed=True, client=client)
+        self.assertFalse(source["passed"])
+        self.assertEqual(source["failedCheck"], "wrong source")
 
     def test_unsuitable_kernel_file_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -120,8 +146,9 @@ class Agent3Tests(unittest.TestCase):
                 "action": "Update kernel configuration",
             }
             result = verify(case, passed=True, suitable=True, client=client)
-            self.assertTrue(result["passed"])
+            self.assertFalse(result["passed"])
             self.assertFalse(result["suitable"])
+            self.assertEqual(result["failedCheck"], "case file different")
             self.assertEqual((folder_path / "current.conf").read_text(encoding="utf-8"), before)
             self.assertTrue((folder_path / "backup.conf").exists())
 
@@ -140,6 +167,8 @@ class Agent3Tests(unittest.TestCase):
                     session.apply_user("accept")
                     session.apply_user("approve")
                     session.run_job()
+                    current = root / "kernel" / str(session.case_id) / "current.conf"
+                    current.write_text("a different configuration\n", encoding="utf-8")
                     returned = session.run_job(passed=True)
                     self.assertEqual(returned.case["returnCount"], 1)
                     self.assertEqual(returned.job["task"], "restore")
@@ -156,25 +185,132 @@ class Agent3Tests(unittest.TestCase):
         self.assertEqual(jobs[3]["status"], "done")
         self.assertEqual(jobs[4]["status"], "queued")
 
-    def test_model_can_clean_temporary_files_when_repairs_are_enabled(self):
+    def test_a_present_release_passes_on_mac_windows_and_linux_even_when_the_self_test_failed(self):
+        releases = {
+            "macOS": {
+                "programSource": "Homebrew",
+                "installed": True,
+                "version": "16.115",
+                "source": "Applications",
+                "availableVersion": "16.115.26112915",
+                "availableSource": "Homebrew",
+            },
+            "Windows": {
+                "programSource": "winget",
+                "installed": True,
+                "version": "",
+                "source": "Programs",
+                "availableVersion": "16.115.26112915",
+                "availableSource": "winget",
+            },
+            "Linux": {
+                "programSource": "apt",
+                "installed": True,
+                "version": "",
+                "source": "Programs",
+                "availableVersion": "16.115.26112915",
+                "availableSource": "apt",
+            },
+        }
+
+        class Down:
+            def chat(self, messages, tools=None, temperature=0.2, max_tokens=700):
+                raise RuntimeError("model down")
+
+        for system, fields in releases.items():
+            source = fields["programSource"]
+            status = {"ok": True, **{key: value for key, value in fields.items() if key != "programSource"}}
+            case = {
+                "action": "Install Microsoft PowerPoint",
+                "programName": "Microsoft PowerPoint",
+                "programVersion": "16.115.26112915",
+                "programSource": source,
+                "selfTest": {"ok": False, "detail": "The installed program is not version 16.115.26112915 from Homebrew."},
+                "report": "Install Microsoft PowerPoint",
+            }
+            denying = FakeClient('{"passed": false, "suitable": false, "summary": "Agent 2 failed.", "evidence": []}')
+            with self.subTest(system=system), patch("agent3.program_status", return_value=status):
+                result = verify(case, passed=True, client=denying)
+                without_self_test = dict(case)
+                without_self_test.pop("selfTest")
+                missing_check = verify(without_self_test, passed=True, client=None)
+                stayed = verify(case, passed=True, client=Down())
+                remains = verify(case, passed=False, client=denying)
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["failedCheck"], "")
+            self.assertNotIn("self-test failed", result["summary"])
+            self.assertTrue(missing_check["passed"])
+            self.assertTrue(stayed["passed"])
+            self.assertEqual(stayed["failedCheck"], "")
+            self.assertFalse(remains["passed"])
+            self.assertEqual(remains["failedCheck"], "the original symptom still present")
+
+        wrong_version = {"ok": True, "installed": True, "version": "16.114", "source": "Applications", "availableVersion": "16.115.26112915", "availableSource": "Homebrew"}
+        wrong_source = {"ok": True, "installed": True, "version": "16.115", "source": "Applications", "availableVersion": "16.115.26112915", "availableSource": "Applications"}
+        missing = {"ok": True, "installed": False, "version": "", "source": "", "availableVersion": "16.115.26112915", "availableSource": "Homebrew"}
+        case = {
+            "action": "Install Microsoft PowerPoint",
+            "programName": "Microsoft PowerPoint",
+            "programVersion": "16.115.26112915",
+            "programSource": "Homebrew",
+            "selfTest": {"ok": False},
+        }
+        with patch("agent3.program_status", return_value=wrong_version):
+            version = verify(case, passed=True, client=None)
+        with patch("agent3.program_status", return_value=wrong_source):
+            source = verify(case, passed=True, client=None)
+        with patch("agent3.program_status", return_value=missing):
+            absent = verify(case, passed=True, client=Down())
+        self.assertEqual(version["failedCheck"], "wrong version")
+        self.assertNotIn("repair check failed", version["summary"])
+        self.assertEqual(source["failedCheck"], "wrong source")
+        self.assertNotIn("repair check failed", source["summary"])
+        self.assertFalse(absent["passed"])
+        self.assertEqual(absent["failedCheck"], "missing program")
+
+    def test_a_failed_model_call_does_not_pass_while_the_application_is_missing(self):
+        class Down:
+            def chat(self, messages, tools=None, temperature=0.2, max_tokens=700):
+                raise RuntimeError("model down")
+
+        case = {
+            "action": "Install Spotify",
+            "programName": "Spotify",
+            "programVersion": "1.2.3",
+            "programSource": "Homebrew",
+            "selfTest": {"ok": True, "detail": "Installed."},
+        }
+        missing = {"ok": True, "installed": False, "version": "", "source": "", "availableVersion": "1.2.3", "availableSource": "Homebrew"}
+        with patch("agent3.program_status", return_value=missing):
+            result = verify(case, passed=True, client=Down())
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failedCheck"], "missing program")
+
+    def test_agent3_is_refused_every_write_tool(self):
         call = ToolCall(name="clean_temp_files", arguments={}, call_id="call-1")
         client = ScriptedClient([
             ("", [call]),
             ('{"passed": true, "suitable": true, "summary": "Temporary files were removed.", "evidence": []}', []),
         ])
-        cleaned = {"ok": True, "cleaned_items": 2, "message": "Cleaned 2 temporary items"}
         seen = []
 
         def fake_clean():
             seen.append(True)
-            return cleaned
+            return {"ok": True, "cleaned_items": 2, "message": "Cleaned 2 temporary items"}
 
         with patch("agent2.repairs_enabled", return_value=True), patch.dict("tools.TOOL_REGISTRY", {"clean_temp_files": fake_clean}):
-            result = verify({"report": "The disk is full", "pendingTask": "test"}, passed=True, client=client)
-        self.assertEqual(seen, [True])
-        self.assertTrue(result["passed"])
-        self.assertTrue(result["tool_results"][0]["ok"])
-        self.assertEqual(result["tool_results"][0]["tool"], "clean_temp_files")
+            result = verify({
+                "report": "The disk is full",
+                "action": "Test action",
+                "pendingTask": "test",
+                "selfTest": {"ok": True},
+            }, passed=True, client=client)
+        self.assertEqual(seen, [])
+        self.assertTrue(result["tool_results"][0]["refused"])
+        self.assertFalse(result["tool_results"][0]["ok"])
+        names = [item["function"]["name"] for item in client.tools]
+        for denied in ("clean_temp_files", "restart_service", "write_kernel_config", "backup_kernel_config"):
+            self.assertNotIn(denied, names)
 
 
 if __name__ == "__main__":
