@@ -1,9 +1,12 @@
 """AI client for System Helper — calls an OpenAI-compatible model with tool calling.
 
 Reads configuration from environment variables:
-  MODEL_API_KEY   - API key for the model provider
-  MODEL_BASE_URL  - Base URL (e.g. https://api.openai.com/v1 or https://api.deepseek.com/v1)
-  MODEL_NAME      - Model name (e.g. gpt-4o-mini, deepseek-chat)
+  MODEL_API_KEY    - API key for the local llama.cpp server
+  MODEL_BASE_URL   - Base URL shared by both local models
+  DEEPSEEK_MODEL   - Preset name for the DeepSeek coder
+  QWEN_MODEL       - Preset name for the Qwen coder
+  MODEL_NAME       - Whichever local model is active
+  MODEL_PROVIDER   - deepseek, qwen, or gemini
 
 Supports OpenAI-style tool calling so the AI can decide which PC repair
 tools to execute.
@@ -48,20 +51,36 @@ def _load_env_file() -> None:
 _load_env_file()
 
 
-LOCAL = "local"
+DEEPSEEK = "deepseek"
+QWEN = "qwen"
 GEMINI = "gemini"
+# Older configs stored one local model under MODEL_PROVIDER=local.
+_LEGACY_LOCAL = "local"
 
 
 def _providers() -> dict[str, dict[str, Any]]:
-    """Local Qwen and live Gemini. Keys stay in the environment."""
+    """Both local llama.cpp models and live Gemini. Keys stay in the environment."""
+    local_key = os.getenv("MODEL_API_KEY", "")
+    local_url = os.getenv("MODEL_BASE_URL", "http://127.0.0.1:8081/v1").rstrip("/")
+    deepseek = os.getenv("DEEPSEEK_MODEL", "DeepSeek-Coder-V2-Lite") or "DeepSeek-Coder-V2-Lite"
+    qwen = os.getenv("QWEN_MODEL", "Qwen2.5-Coder-14B") or "Qwen2.5-Coder-14B"
     return {
-        LOCAL: {
-            "id": LOCAL,
-            "label": os.getenv("MODEL_NAME", "Qwen2.5-Coder-14B") or "Qwen2.5-Coder-14B",
+        DEEPSEEK: {
+            "id": DEEPSEEK,
+            "label": deepseek,
             "kind": "local",
-            "api_key": os.getenv("MODEL_API_KEY", ""),
-            "base_url": os.getenv("MODEL_BASE_URL", "http://127.0.0.1:8081/v1").rstrip("/"),
-            "model": os.getenv("MODEL_NAME", "Qwen2.5-Coder-14B"),
+            "api_key": local_key,
+            "base_url": local_url,
+            "model": deepseek,
+            "no_thinking": True,
+        },
+        QWEN: {
+            "id": QWEN,
+            "label": qwen,
+            "kind": "local",
+            "api_key": local_key,
+            "base_url": local_url,
+            "model": qwen,
             "no_thinking": True,
         },
         GEMINI: {
@@ -77,8 +96,16 @@ def _providers() -> dict[str, dict[str, Any]]:
 
 
 def active_provider() -> str:
-    choice = os.getenv("MODEL_PROVIDER", LOCAL).strip().lower()
-    return choice if choice in _providers() else LOCAL
+    choice = os.getenv("MODEL_PROVIDER", "").strip().lower()
+    providers = _providers()
+    if choice in providers:
+        return choice
+    if choice in ("", _LEGACY_LOCAL):
+        name = os.getenv("MODEL_NAME", "")
+        if name.lower().startswith("deepseek"):
+            return DEEPSEEK
+        return QWEN
+    return QWEN
 
 
 def model_choices() -> dict[str, Any]:
@@ -98,37 +125,47 @@ def model_choices() -> dict[str, Any]:
 
 
 def select_model(provider: str, persist: bool = True) -> dict[str, Any]:
-    """Use the local Qwen model or live Gemini for the next agent call."""
+    """Use DeepSeek, Qwen, or live Gemini for the next agent call."""
     choice = str(provider or "").strip().lower()
+    if choice == _LEGACY_LOCAL:
+        choice = QWEN
     providers = _providers()
     if choice not in providers:
-        raise ValueError("model must be local or gemini")
+        raise ValueError("model must be deepseek, qwen, or gemini")
     if not providers[choice]["api_key"]:
         raise ValueError(f"{providers[choice]['label']} is not configured")
     os.environ["MODEL_PROVIDER"] = choice
+    if providers[choice]["kind"] == "local":
+        os.environ["MODEL_NAME"] = providers[choice]["model"]
     if persist:
-        _persist_provider(choice)
+        _persist_provider(choice, providers[choice])
     return model_choices()
 
 
-def _persist_provider(choice: str) -> None:
+def _persist_provider(choice: str, item: dict[str, Any]) -> None:
     path = os.path.join(os.path.dirname(__file__), "..", ".env")
     if not os.path.isfile(path):
         return
     with open(path, encoding="utf-8") as handle:
         lines = handle.readlines()
     written = False
+    name_written = item["kind"] != "local"
     updated = []
     for line in lines:
         if line.strip().startswith("MODEL_PROVIDER="):
             updated.append(f"MODEL_PROVIDER={choice}\n")
             written = True
+        elif item["kind"] == "local" and line.strip().startswith("MODEL_NAME="):
+            updated.append(f"MODEL_NAME={item['model']}\n")
+            name_written = True
         else:
             updated.append(line)
+    if updated and not updated[-1].endswith("\n"):
+        updated[-1] = updated[-1] + "\n"
     if not written:
-        if updated and not updated[-1].endswith("\n"):
-            updated[-1] = updated[-1] + "\n"
         updated.append(f"MODEL_PROVIDER={choice}\n")
+    if not name_written:
+        updated.append(f"MODEL_NAME={item['model']}\n")
     with open(path, "w", encoding="utf-8") as handle:
         handle.writelines(updated)
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from actions import action_kind, installed_release, product_present
+from actions import action_kind, installed_release, program_remains
 from activity import console, model_where, note
 from runs import TaskStopped
 from agent_bus import handoff_from
@@ -103,10 +103,13 @@ def _decide(
     if kind == "install":
         passed, failed = _install_retest(case)
         return passed, failed, suitable_result
-    if kind == "uninstall" and _listed_names(case):
+    if kind == "uninstall":
         passed, failed = _uninstall_retest(case)
-        if not passed:
-            return False, failed, suitable_result
+        return passed, failed, suitable_result
+    # Advice does not run Agent 2, so there is no repair check to fail.
+    if own is None and not str(case.get("action") or "").strip():
+        passed, failed = _fault_retest(case)
+        return passed, failed, suitable_result
     if own is not True:
         failed = "case file different" if file_suitable is False else "repair check failed"
         return False, failed, suitable_result
@@ -187,21 +190,17 @@ def _name_list(value: object) -> list[str]:
 
 def _uninstall_retest(case: dict) -> tuple[bool, str]:
     listed = _listed_names(case)
-    if listed:
-        roots = case.get("appRoots")
-        for name in listed:
-            if product_present(name, roots):
-                return False, "program still present"
-        return True, ""
-    name, _version, _source = _program(case)
-    if not name:
-        action = str(case.get("action") or "")
-        name = action.split(" ", 1)[1].strip() if action.lower().startswith("uninstall ") else ""
-    if not name:
+    if not listed:
+        name, _version, _source = _program(case)
+        if not name:
+            action = str(case.get("action") or "")
+            name = action.split(" ", 1)[1].strip() if action.lower().startswith("uninstall ") else ""
+        listed = [name] if name else []
+    if not listed:
         return False, "program still present"
-    status = program_status(name, roots=case.get("appRoots"))
-    if status.get("installed"):
-        return False, "program still present"
+    for name in listed:
+        if program_remains(case, name):
+            return False, "program still present"
     return True, ""
 
 

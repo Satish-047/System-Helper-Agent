@@ -239,6 +239,8 @@ def find(text: str) -> Repair | None:
     restart = ("restart", "re-enable", "reenable", "disable and enable", "off and on", "reset")
     if adapter and any(word in lowered for word in restart):
         return BY_KEY["wifi_restart"]
+    if wifi and "configuration" in lowered:
+        return BY_KEY["wifi_restart"]
     return None
 
 

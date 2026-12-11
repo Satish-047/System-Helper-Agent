@@ -13,6 +13,7 @@ from actions import (
     _package_name,
     install_approved,
     install_package,
+    local_cask_matches,
     perform_approved,
     same_version,
     set_appearance,
@@ -460,7 +461,7 @@ class ActionTests(unittest.TestCase):
 
             def run(cmd, timeout=30, quiet=False):
                 calls.append(cmd)
-                if cmd[:3] == ["sudo", "-n", "true"] or (cmd and Path(str(cmd[0])).name == "dpkg"):
+                if cmd and Path(str(cmd[0])).name == "dpkg":
                     return {"ok": True, "stdout": "Status: install ok installed\n"}
                 return {"ok": True, "stdout": "purged"}
 
@@ -471,13 +472,15 @@ class ActionTests(unittest.TestCase):
                 "dataHome": root / ".local" / "share",
                 "trashRoot": root / "Trash",
             }
-            with patch("actions.shutil.which", side_effect=which), patch("actions.run_command", side_effect=run):
+            with patch("actions.platform.system", return_value="Linux"), patch(
+                "actions.shutil.which", side_effect=which
+            ), patch("actions.run_command", side_effect=run):
                 result = uninstall_application(case, "Spotify")
             self.assertTrue(result["ok"])
             self.assertFalse(config.exists())
             purge = next(cmd for cmd in calls if "purge" in cmd)
-            self.assertEqual(purge[:5], ["sudo", "-n", "apt-get", "purge", "-y"])
-            self.assertIn("spotify", purge)
+            self.assertEqual(purge[:5], ["pkexec", "apt-get", "purge", "-y", "spotify"])
+            self.assertNotIn("sudo", purge)
             for cmd in calls:
                 self.assertNotIn("brew", " ".join(str(part) for part in cmd))
 
@@ -537,8 +540,8 @@ class ActionTests(unittest.TestCase):
         text = " ".join(install)
         self.assertIn("-Verb RunAs", text)
         self.assertIn("--force", text)
-        self.assertIn("--name", text)
-        self.assertIn("Spotify", text)
+        self.assertIn("--id", text)
+        self.assertIn("Spotify.Spotify", text)
         for cmd in calls:
             self.assertNotIn("brew", " ".join(cmd))
 
@@ -791,6 +794,71 @@ class ActionTests(unittest.TestCase):
         self.assertIn("reinstall --cask microsoft-powerpoint", text)
         self.assertIn("The install was not approved.", declined["message"])
         self.assertNotIn("already installed", declined["message"].lower())
+
+    def test_a_short_name_matches_the_downloaded_cask_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cask = root / "Caskroom"
+            version = cask / "microsoft-powerpoint" / "16.115.26112915"
+            version.mkdir(parents=True)
+            (version / "Microsoft_PowerPoint_16.115.26112915_Installer.pkg").write_text("pkg", encoding="utf-8")
+            (cask / "microsoft-excel" / "16.115").mkdir(parents=True)
+            with patch("actions.shutil.which", return_value="/opt/homebrew/bin/brew"), patch(
+                "actions._caskroom_root", return_value=cask
+            ):
+                one = local_cask_matches("powerpoint")
+                exact = local_cask_matches("Microsoft Powerpoint")
+                many = local_cask_matches("microsoft")
+                other = local_cask_matches("vlc")
+        self.assertEqual(one, [{
+            "token": "microsoft-powerpoint",
+            "name": "Microsoft Powerpoint",
+            "version": "16.115.26112915",
+            "source": "Homebrew",
+        }])
+        self.assertEqual(exact, one)
+        self.assertEqual({item["token"] for item in many}, {"microsoft-powerpoint", "microsoft-excel"})
+        self.assertEqual(other, [])
+
+    def test_uninstall_removes_a_downloaded_cask_when_the_app_is_absent(self):
+        calls = []
+
+        def run(cmd, timeout=30, quiet=False):
+            calls.append(list(cmd))
+            if any("uninstall" in str(part) for part in cmd):
+                return {"ok": True, "stdout": "Uninstalled microsoft-powerpoint", "stderr": ""}
+            return {"ok": True, "stdout": "", "stderr": ""}
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            case = {
+                "action": "Uninstall Microsoft Powerpoint",
+                "programName": "Microsoft Powerpoint",
+                "programVersion": "16.115.26112915",
+                "programSource": "Homebrew",
+                "report": "please uninstall powerpoint",
+                "supportRoots": [],
+                "libraryRoot": root / "Library",
+                "trashRoot": root / "Trash",
+            }
+            missing = {"ok": True, "installed": False, "version": "", "source": "", "availableVersion": "", "availableSource": ""}
+            with patch.dict(os.environ, {"SYSTEM_HELPER_REPAIR": "1"}), patch(
+                "actions.program_status", return_value=missing
+            ), patch("actions.program_remains", return_value=False), patch(
+                "actions._matching_casks", return_value=["microsoft-powerpoint"]
+            ), patch("actions.shutil.which", return_value="/opt/homebrew/bin/brew"), patch(
+                "actions.run_command", side_effect=run
+            ), patch("actions._matching_apps", return_value=[]), patch("actions._leftover_paths", return_value=[]):
+                result = perform_approved(case)
+        self.assertNotIn("already not installed", result["message"].lower())
+        text = " ".join(str(part) for cmd in calls for part in cmd)
+        self.assertIn("brew", text)
+        self.assertIn("uninstall", text)
+        self.assertIn("--cask", text)
+        self.assertIn("microsoft-powerpoint", text)
+        self.assertIn("osascript", text)
+        self.assertIn("with administrator privileges", text)
+        self.assertNotIn("sudo -n", text)
 
     def test_a_windows_listing_without_program_files_runs_the_installer(self):
         with tempfile.TemporaryDirectory() as folder:

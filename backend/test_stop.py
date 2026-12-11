@@ -394,16 +394,15 @@ class StopTests(unittest.TestCase):
     def test_the_window_has_one_stop_control(self):
         source = (ROOT / "renderer" / "renderer.js").read_text(encoding="utf-8")
         page = (ROOT / "renderer" / "index.html").read_text(encoding="utf-8")
-        self.assertIn('button.textContent = "Stop"', source)
-        self.assertIn('button.title = "Cancel"', source)
-        self.assertIn('button.setAttribute("aria-label", "Terminate")', source)
+        self.assertIn('button.textContent = working ? "Cancel" : "Send"', source)
+        self.assertIn('button.title = working ? "Cancel" : "Send"', source)
+        self.assertIn('button.setAttribute("aria-label", working ? "Terminate" : "Send")', source)
         self.assertEqual(source.count("/stop"), 1)
         self.assertIn("finishWork", source)
         self.assertIn("caseWatch = false", source)
-        self.assertIn('data-stop="true"', page)
-        self.assertIn(">Stop</button>", page)
-        self.assertIn('title="Cancel"', page)
-        self.assertIn('aria-label="Terminate"', page)
+        self.assertEqual(page.count('data-stop="true"'), 1)
+        self.assertIn(">Send</button>", page)
+        self.assertNotIn(">Stop</button>", page)
         self.assertIn('caseId: snap.caseId || state.activity.caseId || null', source)
 
 

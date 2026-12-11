@@ -14,6 +14,8 @@ const noticeList = document.querySelector("#notice-list");
 const clearNotices = document.querySelector("#clear-notices");
 const loader = document.querySelector("#loader");
 const modelSwitch = document.querySelector("#model-switch");
+const themeSwitch = document.querySelector("#theme-switch");
+const themeKey = "system-helper-theme";
 let modelState = null;
 let activityTimer = null;
 let activityMark = null;
@@ -101,8 +103,9 @@ function pill(status) {
 }
 
 function placeActivity() {
-  const mounted = document.querySelector(".bubble.loading [data-activity-term], .case-actions [data-activity-term]");
+  const mounted = document.querySelector(".case-actions [data-activity-term]");
   loader.hidden = !state.busy || Boolean(mounted);
+  paintComposer();
 }
 
 function activityView() {
@@ -119,19 +122,18 @@ function activityView() {
   const term = document.createElement("div");
   term.className = "agent-terminal";
   term.dataset.activityTerm = "true";
-  wrap.append(row, term, stopControl());
+  wrap.append(row, term);
   return wrap;
 }
 
-function stopControl() {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "danger stop-task";
-  button.textContent = "Stop";
-  button.title = "Cancel";
-  button.setAttribute("aria-label", "Terminate");
-  button.dataset.stop = "true";
-  return button;
+function paintComposer() {
+  const button = composer.querySelector("button");
+  const working = state.busy || caseWatch;
+  button.textContent = working ? "Cancel" : "Send";
+  button.title = working ? "Cancel" : "Send";
+  button.setAttribute("aria-label", working ? "Terminate" : "Send");
+  button.disabled = false;
+  composer.hidden = state.screen !== "chat" && !working;
 }
 
 function runningCaseId() {
@@ -233,9 +235,7 @@ function paintActivity() {
   for (const term of document.querySelectorAll("[data-activity-term]")) {
     paintTerminal(term, shown);
   }
-  for (const button of document.querySelectorAll("[data-stop]")) {
-    button.disabled = !runningCaseId();
-  }
+  paintComposer();
 }
 
 function stopActivity() {
@@ -263,9 +263,6 @@ function ensureActivityPoll() {
 
 function mountLivePanel() {
   if (state.screen === "chat") {
-    if (!document.querySelector(".bubble.loading [data-activity-term]")) {
-      addMessage({ role: "assistant", loading: true });
-    }
     return;
   }
   if (state.screen !== "case") {
@@ -304,8 +301,8 @@ async function readActivity() {
 
 async function beginWork() {
   state.busy = true;
-  composer.querySelector("button").disabled = true;
   messageInput.disabled = true;
+  paintComposer();
   state.activity = { phase: "Thinking", lines: [], terminal: [], caseId: null };
   mountLivePanel();
   paintActivity();
@@ -329,8 +326,8 @@ function endWork() {
   if (!caseWatch) {
     stopActivity();
   }
-  composer.querySelector("button").disabled = false;
   messageInput.disabled = false;
+  paintComposer();
   placeActivity();
   if (modelState) {
     renderModelSwitch(modelState);
@@ -342,8 +339,8 @@ function updateChrome() {
   const onCase = state.screen === "case";
   screenTitle.textContent = onCase && state.active ? state.active.title : titles[state.screen];
   backButton.hidden = !onCase;
-  navChat.hidden = onChat;
-  composer.hidden = !onChat;
+  navChat.classList.toggle("active", onChat);
+  paintComposer();
   navCases.classList.toggle("active", state.screen === "cases");
   navHistory.classList.toggle("active", state.screen === "history");
   const unread = state.notices.filter((item) => !item.read).length;
@@ -379,6 +376,16 @@ function setScreen(screen) {
 
 function showChat() {
   view.replaceChildren();
+  if (!state.messages.length) {
+    const start = document.createElement("p");
+    start.className = "start-line";
+    start.textContent = "Any issue? Describe it here.";
+    view.append(start);
+    if (!state.busy) {
+      messageInput.focus();
+    }
+    return;
+  }
   const thread = document.createElement("div");
   thread.className = "thread";
   for (const message of state.messages) {
@@ -393,9 +400,7 @@ function showChat() {
     if (message.status) {
       bubble.append(pill(message.status));
     }
-    const text = document.createElement("div");
-    text.textContent = message.text;
-    bubble.append(text);
+    appendMessageBody(bubble, message.text);
     if (message.evidence) {
       const list = document.createElement("ul");
       list.className = "evidence";
@@ -417,12 +422,7 @@ function showChat() {
       const actions = document.createElement("div");
       actions.className = "actions";
       for (const action of message.actions) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = action.secondary ? "secondary" : "";
-        button.textContent = action.label;
-        button.addEventListener("click", action.onClick);
-        actions.append(button);
+        actions.append(actionButton(action));
       }
       bubble.append(actions);
     }
@@ -434,6 +434,112 @@ function showChat() {
   if (!state.busy) {
     messageInput.focus();
   }
+}
+
+function appendStructured(bubble, text) {
+  const blocks = [];
+  let steps = [];
+  const flush = () => {
+    if (!steps.length) {
+      return;
+    }
+    blocks.push({ type: "steps", items: steps });
+    steps = [];
+  };
+  for (const line of String(text || "").split(/\n+/)) {
+    const cleaned = line.trim();
+    if (!cleaned) {
+      continue;
+    }
+    const match = cleaned.match(/^\d+[.)]\s+(.+)$/);
+    if (match) {
+      steps.push(match[1]);
+    } else {
+      flush();
+      blocks.push({ type: "text", text: cleaned });
+    }
+  }
+  flush();
+  if (!blocks.some((block) => block.type === "steps")) {
+    return false;
+  }
+  for (const block of blocks) {
+    if (block.type === "text") {
+      const node = document.createElement("p");
+      node.className = "reply-line";
+      node.textContent = block.text;
+      bubble.append(node);
+    } else {
+      const list = document.createElement("ol");
+      list.className = "reply-steps";
+      for (const item of block.items) {
+        const line = document.createElement("li");
+        line.textContent = item;
+        list.append(line);
+      }
+      bubble.append(list);
+    }
+  }
+  return true;
+}
+
+function splitAppNames(list) {
+  const text = String(list || "").trim().replace(/,\s+and\s+/i, ", ").replace(/\s+and\s+(?=[^,]+$)/i, ", ");
+  return text.split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+function appRoster(text) {
+  const source = String(text || "");
+  const match = source.match(/I found these apps:\s*([\s\S]+?)\.\s*(?:Some of them do not appear in Choose Application because they are installed in the vendor support folder\.\s*)?Should I remove these\?/);
+  if (!match) {
+    return null;
+  }
+  const names = splitAppNames(match[1]);
+  if (names.length < 2) {
+    return null;
+  }
+  return {
+    names,
+    after: source.slice(match.index + match[0].length).trim(),
+  };
+}
+
+function appendMessageBody(bubble, text) {
+  const roster = appRoster(text);
+  if (!roster) {
+    if (!appendStructured(bubble, text)) {
+      const node = document.createElement("div");
+      node.textContent = text;
+      bubble.append(node);
+    }
+    return;
+  }
+  const lead = document.createElement("p");
+  lead.className = "app-ask";
+  lead.textContent = "I found these apps. Should I remove these?";
+  const list = document.createElement("ul");
+  list.className = "app-rows";
+  for (const name of roster.names) {
+    const row = document.createElement("li");
+    row.textContent = name;
+    list.append(row);
+  }
+  bubble.append(lead, list);
+  if (roster.after) {
+    const rest = document.createElement("div");
+    rest.className = "app-rest";
+    rest.textContent = roster.after;
+    bubble.append(rest);
+  }
+}
+
+function actionButton(action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = action.label === "Approve" ? "approve" : (action.secondary ? "secondary" : "");
+  button.textContent = action.label;
+  button.addEventListener("click", action.onClick);
+  return button;
 }
 
 function addMessage(message) {
@@ -552,9 +658,10 @@ function followUp(item, job, record) {
     };
   }
   if (item.step === "review" && item.classification !== "unknown") {
-    const note = item.correction ? `\n\nYour correction: ${item.correction}` : "";
+    const note = item.correction ? `Your correction: ${item.correction}` : "";
+    const parts = [item.summary, item.advice, `Classification: ${item.classification}`, note].filter(Boolean);
     return {
-      text: `${item.summary}\n\nClassification: ${item.classification}${note}`,
+      text: parts.join("\n\n"),
       evidence: item.evidence,
       actions: [
         { label: "The findings are wrong", secondary: true, onClick: openCorrection },
@@ -635,7 +742,6 @@ function pushNotice(caseId, title, body) {
 async function continueInvestigation(text) {
   const generation = startWork();
   addMessage({ role: "user", text });
-  addMessage({ role: "assistant", loading: true });
   await beginWork();
   try {
     const result = await window.systemHelper.api("POST", `/orchestrator/cases/${state.active.id}`, {
@@ -655,7 +761,6 @@ async function continueInvestigation(text) {
 async function startCase(report) {
   const generation = startWork();
   addMessage({ role: "user", text: report });
-  addMessage({ role: "assistant", loading: true });
   await beginWork();
   try {
     const result = await window.systemHelper.api("POST", "/orchestrator/open", { report });
@@ -745,7 +850,6 @@ function openCorrection() {
       const generation = startWork();
       clearActions();
       addMessage({ role: "user", text });
-      addMessage({ role: "assistant", loading: true });
       await beginWork();
       try {
         const result = await sendEvent("correction", { text });
@@ -793,13 +897,11 @@ function caseCards(items) {
     const copy = document.createElement("div");
     const name = document.createElement("strong");
     name.textContent = item.title;
-    const description = document.createElement("p");
-    description.className = "description";
-    description.textContent = item.description;
-    const meta = document.createElement("span");
-    meta.textContent = `${formatDate(item.createdAt)} · ${item.classification}`;
-    copy.append(name, description, meta);
-    card.append(copy, pill(item.status));
+    const outcome = document.createElement("span");
+    outcome.className = "outcome";
+    outcome.textContent = item.outcome || statusLabel[item.status] || item.status;
+    copy.append(name, outcome);
+    card.append(copy);
     card.addEventListener("click", () => showCase(item.id));
     list.append(card);
   }
@@ -918,12 +1020,7 @@ async function showCase(id) {
       const row = document.createElement("div");
       row.className = "actions";
       for (const action of follow.actions) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = action.secondary ? "secondary" : "";
-        button.textContent = action.label;
-        button.addEventListener("click", action.onClick);
-        row.append(button);
+        row.append(actionButton(action));
       }
       actions.prepend(row);
     }
@@ -1091,9 +1188,18 @@ function openPopup({ title, body, field, secondary, primary, onPrimary }) {
   popup.showModal();
 }
 
+messageInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") {
+    return;
+  }
+  event.preventDefault();
+  composer.requestSubmit();
+});
+
 composer.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (state.busy) {
+  if (state.busy || caseWatch) {
+    stopTask();
     return;
   }
   const report = messageInput.value.trim();
@@ -1128,7 +1234,7 @@ navBell.addEventListener("click", () => {
   }
 });
 document.addEventListener("click", (event) => {
-  if (event.target.closest("[data-stop]")) {
+  if (event.target.closest("[data-stop]") && (state.busy || caseWatch)) {
     event.preventDefault();
     stopTask();
     return;
@@ -1137,21 +1243,55 @@ document.addEventListener("click", (event) => {
     notices.hidden = true;
   }
 });
-function renderModelSwitch(payload) {
-  modelState = payload;
-  modelSwitch.replaceChildren();
-  for (const item of payload.models || []) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = item.active ? "active" : "";
-    button.disabled = state.busy || (!item.configured && !item.active);
-    const kind = item.kind === "live" ? "Live" : "Local";
-    button.textContent = item.id === "gemini" ? "Gemini" : "Qwen2.5-Coder-14B";
-    button.title = item.configured ? `${item.model} · ${kind}` : `${item.label} is not configured`;
-    button.addEventListener("click", () => chooseModel(item.id));
-    modelSwitch.append(button);
+function applyTheme(theme) {
+  const choice = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = choice;
+  try {
+    localStorage.setItem(themeKey, choice);
+  } catch (error) {
+    // The switch still changes the current window when storage is blocked.
+  }
+  for (const button of themeSwitch.querySelectorAll("button")) {
+    const active = button.dataset.themeChoice === choice;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
   }
 }
+
+themeSwitch.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-theme-choice]");
+  if (!button) {
+    return;
+  }
+  applyTheme(button.dataset.themeChoice);
+});
+applyTheme(document.documentElement.dataset.theme || "dark");
+
+function renderModelSwitch(payload) {
+  modelState = payload;
+  const models = payload.models || [];
+  modelSwitch.replaceChildren();
+  for (const item of models) {
+    const option = document.createElement("option");
+    option.value = item.id;
+    const kind = item.kind === "live" ? "Live" : "Local";
+    option.textContent = item.label;
+    option.disabled = !item.configured && !item.active;
+    option.title = item.configured ? `${item.model} · ${kind}` : `${item.label} is not configured`;
+    modelSwitch.append(option);
+  }
+  const active = models.find((item) => item.active);
+  if (active) {
+    modelSwitch.value = active.id;
+    const kind = active.kind === "live" ? "Live" : "Local";
+    modelSwitch.title = active.configured ? `${active.model} · ${kind}` : `${active.label} is not configured`;
+  }
+  modelSwitch.disabled = state.busy || models.length === 0;
+}
+
+modelSwitch.addEventListener("change", () => {
+  chooseModel(modelSwitch.value);
+});
 
 async function loadModelSwitch() {
   try {
@@ -1168,6 +1308,9 @@ async function chooseModel(id) {
   try {
     renderModelSwitch(await window.systemHelper.api("POST", "/model", { model: id }));
   } catch (error) {
+    if (modelState) {
+      renderModelSwitch(modelState);
+    }
     saveError(error);
   }
 }

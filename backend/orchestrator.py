@@ -47,7 +47,7 @@ _ai_provider = ""
 def get_ai_client() -> AIClient | None:
     """Return a configured AI client, or None if AI is not set up.
 
-    A switch between local Qwen and live Gemini builds a new client.
+    A switch between DeepSeek, Qwen, and live Gemini builds a new client.
     """
     global _ai_client, _ai_provider
     from ai_client import active_provider

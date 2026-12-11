@@ -924,14 +924,28 @@ def _program_file(path: Path, name: str, system: str) -> bool:
     return names_match(stem, name)
 
 
+def _catalog_program(name: str):
+    """The fixed package for this name, loaded late so actions and tools can share it."""
+    from actions import known_program
+
+    return known_program(name)
+
+
 def macos_application(name: str) -> dict[str, Any]:
     """The .app bundle, including one nested under a vendor folder. A Caskroom .pkg does not count."""
-    if not _name_key(name):
-        return {"installed": False, "version": "", "source": ""}
-    for root in macos_app_roots():
-        found = iter_programs(root, name, "Darwin")
-        if found:
-            return {"installed": True, "version": _plist_version(found[0]), "source": "Applications"}
+    labels = [name]
+    catalog = _catalog_program(name)
+    if catalog:
+        labels = list(catalog.apps) + [name]
+    seen = []
+    for label in labels:
+        if not label or label in seen or not _name_key(label):
+            continue
+        seen.append(label)
+        for root in macos_app_roots():
+            found = iter_programs(root, label, "Darwin")
+            if found:
+                return {"installed": True, "version": _plist_version(found[0]), "source": "Applications"}
     return {"installed": False, "version": "", "source": ""}
 
 
@@ -968,8 +982,13 @@ def windows_program_state(token: str) -> str:
 
 def windows_application(name: str) -> dict[str, Any]:
     """Program files on disk, including a vendor folder. A package listing does not count."""
-    if windows_program_state(name) == "present":
-        return {"installed": True, "version": "", "source": "Programs"}
+    labels = [name]
+    catalog = _catalog_program(name)
+    if catalog:
+        labels = list(catalog.apps) + [name]
+    for label in labels:
+        if windows_program_state(label) == "present":
+            return {"installed": True, "version": "", "source": "Programs"}
     return {"installed": False, "version": "", "source": ""}
 
 
@@ -1064,6 +1083,34 @@ def _manager_program(name: str) -> dict[str, Any]:
     return {}
 
 
+def _local_cask_token(name: str) -> str:
+    """The one Caskroom folder whose name contains every word of this request.
+
+    A short name such as powerpoint matches microsoft-powerpoint. Several
+    matches are not a guess, so this returns nothing.
+    """
+    wanted = {word for word in _program_token(name).split("-") if word}
+    if not wanted:
+        return ""
+    matches: list[str] = []
+    for root in (Path("/opt/homebrew/Caskroom"), Path("/usr/local/Caskroom")):
+        if not root.is_dir():
+            continue
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            words = set(child.name.casefold().split("-"))
+            if wanted <= words and child.name not in matches:
+                matches.append(child.name)
+    if len(matches) == 1:
+        return matches[0]
+    return ""
+
+
 def _program_token(name: str) -> str:
     words = []
     for word in name.replace("_", " ").split():
@@ -1075,7 +1122,8 @@ def _program_token(name: str) -> str:
 
 def _brew_program(name: str) -> dict[str, Any]:
     brew = shutil.which("brew")
-    token = _program_token(name)
+    catalog = _catalog_program(name)
+    token = catalog.cask if catalog else _program_token(name)
     if not brew or not token:
         return {}
     saved = {key: os.environ.get(key) for key in ("HOMEBREW_NO_AUTO_UPDATE", "HOMEBREW_NO_ENV_HINTS")}
@@ -1086,6 +1134,13 @@ def _brew_program(name: str) -> dict[str, Any]:
         parsed = _brew_cask(cask.get("stdout") or "")
         if parsed:
             return parsed
+        # "powerpoint" is not a cask token. The local cask may be microsoft-powerpoint.
+        local = _local_cask_token(name)
+        if local and local != token:
+            named = run_command([brew, "info", "--cask", "--json=v2", local], timeout=40, quiet=True)
+            parsed = _brew_cask(named.get("stdout") or "")
+            if parsed:
+                return parsed
         formula = run_command([brew, "info", "--json=v2", token], timeout=40, quiet=True)
         return _brew_formula(formula.get("stdout") or "")
     finally:
@@ -1151,18 +1206,22 @@ def _winget_program(name: str) -> dict[str, Any]:
     winget = shutil.which("winget")
     if not winget:
         return {}
+    catalog = _catalog_program(name)
+    flag = "--id" if catalog else "--name"
+    query = catalog.winget if catalog else name
     shown = run_command(
-        [winget, "show", "--name", name, "--accept-source-agreements", "--disable-interactivity"],
+        [winget, "show", flag, query, "--accept-source-agreements", "--disable-interactivity"],
         timeout=40,
         quiet=True,
     )
     available = _labelled_version(shown.get("stdout") or "")
     listed = run_command(
-        [winget, "list", "--name", name, "--accept-source-agreements", "--disable-interactivity"],
+        [winget, "list", flag, query, "--accept-source-agreements", "--disable-interactivity"],
         timeout=40,
         quiet=True,
     )
-    installed = name.casefold() in str(listed.get("stdout") or "").casefold()
+    listed_text = str(listed.get("stdout") or "").casefold()
+    installed = query.casefold() in listed_text or name.casefold() in listed_text
     installed_version = _labelled_version(listed.get("stdout") or "") if installed else ""
     return {
         "installed": installed,
@@ -1181,8 +1240,22 @@ def _labelled_version(text: str) -> str:
 
 
 def _linux_program(name: str) -> dict[str, Any]:
-    token = _program_token(name)
+    catalog = _catalog_program(name)
+    token = catalog.linux if catalog and catalog.linux else _program_token(name)
     flatpak = shutil.which("flatpak")
+    if flatpak and catalog and catalog.flatpak:
+        listed = run_command([flatpak, "list", "--app", "--columns=application,name,version"], timeout=30, quiet=True)
+        for line in str(listed.get("stdout") or "").splitlines():
+            parts = line.split("\t")
+            if parts and parts[0].strip().casefold() == catalog.flatpak.casefold():
+                version = parts[2].strip() if len(parts) > 2 else ""
+                return {
+                    "installed": True,
+                    "version": version,
+                    "source": "Flatpak",
+                    "availableVersion": version,
+                    "availableSource": "Flatpak",
+                }
     if flatpak:
         listed = run_command([flatpak, "list", "--app", "--columns=application,name,version"], timeout=30, quiet=True)
         for line in str(listed.get("stdout") or "").splitlines():

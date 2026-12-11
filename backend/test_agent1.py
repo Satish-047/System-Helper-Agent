@@ -13,6 +13,7 @@ from agent1 import (
     _busy_processes,
     _disk_issue,
     _matching_reports,
+    _step_lines,
     check_kernel,
     check_machine,
     check_software,
@@ -68,14 +69,47 @@ class FakeClient:
 
 
 class Agent1Tests(unittest.TestCase):
-    def test_model_message_is_the_reply(self):
-        client = FakeClient([(SOFTWARE_REPLY, [])])
+    def test_a_paragraph_of_advice_becomes_short_steps(self):
+        paragraph = (
+            "I recommend running a disk check to see if files are corrupted. "
+            "Open Spotlight and type Disk Utility. "
+            "Select the startup disk and click First Aid."
+        )
+        steps = _step_lines(paragraph).splitlines()
+        self.assertEqual(steps, [
+            "1. Open Spotlight and type Disk Utility.",
+            "2. Select the startup disk and click First Aid.",
+        ])
+        reply = """{
+          "classification": "mixed",
+          "summary": "The laptop is slow. I will look at the disk next.",
+          "evidence": [],
+          "action": "",
+          "actionDetail": "",
+          "advice": "%s",
+          "identified": true
+        }""" % paragraph
+        client = FakeClient([(reply, []), (reply, [])])
         clear = {"ok": True, "issues": [], "summary": "No machine issue found.", "kind": "machine", "crashes": []}
-        with patch("agent1._recent_reports", return_value=[]), patch("agent1.check_machine", return_value=clear), patch("agent1.check_software", return_value=clear):
+        search = {"ok": True, "results": []}
+        with patch("agent1._recent_reports", return_value=[]), patch("agent1.check_machine", return_value=clear), patch(
+            "agent1.check_software", return_value=clear
+        ), patch("agent1.web_search", return_value=search):
+            result = investigate({"report": "the laptop is getting slow"}, client=client)
+        self.assertEqual(result["summary"], "The laptop is slow.")
+        self.assertEqual(result["advice"].splitlines(), steps)
+
+    def test_model_message_is_the_reply(self):
+        client = FakeClient([(SOFTWARE_REPLY, []), (SOFTWARE_REPLY, [])])
+        clear = {"ok": True, "issues": [], "summary": "No machine issue found.", "kind": "machine", "crashes": []}
+        search = {"ok": True, "results": []}
+        with patch("agent1._recent_reports", return_value=[]), patch("agent1.check_machine", return_value=clear), patch(
+            "agent1.check_software", return_value=clear
+        ), patch("agent1.web_search", return_value=search):
             result = investigate({"report": "The application crashed"}, client=client)
         self.assertEqual(result["classification"], "software")
         self.assertEqual(result["summary"], "A test summary.")
-        self.assertEqual(result["evidence"], ["Test evidence"])
+        self.assertIn("Test evidence", result["evidence"])
         self.assertFalse(any(item.startswith("No machine issue found") for item in result["evidence"]))
         self.assertFalse(any(item.startswith("No software issue found") for item in result["evidence"]))
         self.assertFalse(any(item.startswith("No kernel issue found") for item in result["evidence"]))
@@ -83,24 +117,120 @@ class Agent1Tests(unittest.TestCase):
         self.assertFalse(result["decision"]["applied"])
 
     def test_previous_logs_are_read_before_the_web(self):
-        client = FakeClient([(UNKNOWN_REPLY, [])])
+        early = """{
+          "classification": "software",
+          "summary": "The disk was full.",
+          "evidence": ["Earlier case 3: The disk was full."],
+          "action": "",
+          "actionDetail": "",
+          "advice": "1. Delete old files.",
+          "identified": true
+        }"""
+        client = FakeClient([(early, [])])
+        clear = {"ok": True, "issues": [], "summary": "No machine issue found.", "kind": "machine", "crashes": []}
         case = {
-            "report": "It just stopped",
+            "report": "It stopped because the disk was full",
             "related": [{
                 "id": 3,
-                "report": "It just stopped",
+                "report": "The disk was full",
                 "summary": "The disk was full.",
                 "outcome": "Fixed.",
             }],
         }
-        with patch("agent1.web_search") as searched:
+        with patch("agent1.web_search") as searched, patch("agent1.check_machine", return_value=clear), patch("agent1.check_software", return_value=clear):
             result = investigate(case, client=client)
         searched.assert_not_called()
         self.assertTrue(result["logsUsed"])
-        self.assertIn("The disk was full.", client.messages[-1]["content"])
-        self.assertNotIn("The disk was full.", result["summary"])
+        self.assertEqual(result["advice"], "")
+        self.assertIn("The disk was full.", client.messages[1]["content"])
         self.assertNotIn("Previous logs", result["summary"])
         self.assertNotIn("Earlier case", result["summary"])
+        self.assertFalse(any("Earlier case" in item or "Previous log" in item for item in result["evidence"]))
+
+    def test_a_repeated_complaint_does_not_count_as_a_cause(self):
+        early = """{
+          "classification": "software",
+          "summary": "It appears there is an issue with WhatsApp calling on your Mac.",
+          "evidence": ["Earlier logs indicate a potential issue with WhatsApp calling."],
+          "action": "",
+          "actionDetail": "",
+          "advice": "",
+          "identified": true
+        }"""
+        later = """{
+          "classification": "software",
+          "summary": "WhatsApp calls fail when the connection drops.",
+          "evidence": ["A public note about WhatsApp calls."],
+          "action": "",
+          "actionDetail": "",
+          "advice": "1. Update WhatsApp.\\n2. Try the call again.",
+          "identified": true
+        }"""
+        client = FakeClient([(early, []), (later, [])])
+        search = {"ok": True, "results": [{"title": "WhatsApp calls", "url": "https://example.com/help"}]}
+        clear = {"ok": True, "issues": [], "summary": "No machine issue found.", "kind": "machine", "crashes": []}
+        case = {
+            "report": "please check whatsapp calling issue it was fail when i have to make a call",
+            "related": [{
+                "id": 23,
+                "report": "please check whatsapp calling issue it was fail when i have to make a call",
+                "summary": "It appears there is an issue with WhatsApp calling on your Mac.",
+                "outcome": "",
+            }],
+        }
+        with patch("agent1.web_search", return_value=search) as searched, patch("agent1.check_machine", return_value=clear), patch("agent1.check_software", return_value=clear):
+            result = investigate(case, client=client)
+        searched.assert_called_once()
+        self.assertEqual(result["advice"].splitlines(), [
+            "1. Update WhatsApp.",
+            "2. Try the call again.",
+        ])
+        shown = " ".join([result["summary"], result["advice"], *result["evidence"]])
+        self.assertNotIn("Earlier log", shown)
+
+    def test_unrelated_logs_do_not_appear_and_advice_waits_for_search(self):
+        early = """{
+          "classification": "software",
+          "summary": "WhatsApp calls fail.",
+          "evidence": ["Earlier case 22: Homebrew package for Microsoft PowerPoint."],
+          "action": "",
+          "actionDetail": "",
+          "advice": "1. Reinstall WhatsApp now.",
+          "identified": true
+        }"""
+        later = """{
+          "classification": "software",
+          "summary": "WhatsApp calls fail when the connection drops.",
+          "evidence": ["A public note about WhatsApp calls."],
+          "action": "",
+          "actionDetail": "",
+          "advice": "1. Update WhatsApp.\\n2. Try the call again.",
+          "identified": true
+        }"""
+        client = FakeClient([(early, []), (later, [])])
+        search = {"ok": True, "results": [{"title": "WhatsApp calls", "url": "https://example.com/help"}]}
+        clear = {"ok": True, "issues": [], "summary": "No machine issue found.", "kind": "machine", "crashes": []}
+        case = {
+            "report": "please check whatsapp calling issue it was fail when i have to make a call",
+            "related": [{
+                "id": 22,
+                "report": "uninstall Microsoft Powerpoint",
+                "summary": "Homebrew package for Microsoft PowerPoint.",
+                "outcome": "Still there.",
+            }],
+        }
+        with patch("agent1.web_search", return_value=search) as searched, patch("agent1.check_machine", return_value=clear), patch("agent1.check_software", return_value=clear):
+            result = investigate(case, client=client)
+        searched.assert_called_once()
+        self.assertTrue(result["searched"])
+        self.assertEqual(result["advice"].splitlines(), [
+            "1. Update WhatsApp.",
+            "2. Try the call again.",
+        ])
+        shown = " ".join([result["summary"], result["advice"], *result["evidence"]])
+        self.assertNotIn("Earlier case", shown)
+        self.assertNotIn("Previous log", shown)
+        self.assertNotIn("PowerPoint", shown)
 
     def test_a_new_install_or_uninstall_reply_stays_on_this_case(self):
         related = [{
@@ -216,6 +346,79 @@ class Agent1Tests(unittest.TestCase):
         self.assertEqual(result["programSource"], "Homebrew")
         self.assertIn("1.2.3", result["summary"])
         self.assertIn("Homebrew", result["summary"])
+
+    def test_a_follow_up_keeps_the_uninstall_search(self):
+        status = {
+            "ok": True,
+            "installed": True,
+            "version": "16.115",
+            "source": "Applications",
+            "availableVersion": "16.115.26112915",
+            "availableSource": "Homebrew",
+        }
+
+        def products(query, roots=None):
+            text = str(query or "").casefold()
+            if "vlc" in text:
+                return ["VLC"]
+            if "powerpoint" in text:
+                return ["Microsoft PowerPoint"]
+            return []
+
+        case = {"report": "uninstall Microsoft Powerpoint"}
+        with patch("agent1.vendor_support_roots", return_value=[]), patch("agent1.matching_products", side_effect=products), patch("agent1.program_status", return_value=status):
+            already = investigate({**case, "correction": "in the system already installed Microsoft powerpoint"})
+            again = investigate({**case, "correction": "check again"})
+            noise = investigate({**case, "correction": "dfdsf"})
+            changed = investigate({**case, "correction": "uninstall VLC"})
+        self.assertEqual(already["action"], "Uninstall Microsoft PowerPoint")
+        self.assertEqual(again["action"], "Uninstall Microsoft PowerPoint")
+        self.assertEqual(noise["action"], "Uninstall Microsoft PowerPoint")
+        self.assertNotEqual(already["classification"], "unknown")
+        self.assertEqual(changed["action"], "Uninstall VLC")
+
+    def test_a_short_name_finds_the_downloaded_homebrew_cask(self):
+        status = {
+            "ok": True,
+            "installed": False,
+            "version": "",
+            "source": "",
+            "availableVersion": "",
+            "availableSource": "",
+        }
+        record = {
+            "token": "microsoft-powerpoint",
+            "name": "Microsoft Powerpoint",
+            "version": "16.115.26112915",
+            "source": "Homebrew",
+        }
+        seen = []
+
+        def casks(name):
+            seen.append(name)
+            if "powerpoint" in str(name).casefold():
+                return [record]
+            return []
+
+        case = {"report": "please uninstall powerpoint"}
+        with patch("agent1.vendor_support_roots", return_value=[]), patch("agent1.matching_products", return_value=[]), patch(
+            "agent1.program_status", return_value=status
+        ), patch("agent1.local_cask_matches", side_effect=casks):
+            found = investigate(case)
+            named = investigate({**case, "correction": "Microsoft powerpoint"})
+            again = investigate({**case, "correction": "check again"})
+            missing = investigate({"report": "please uninstall vlc"})
+        self.assertEqual(found["action"], "Uninstall Microsoft Powerpoint")
+        self.assertEqual(found["programVersion"], "16.115.26112915")
+        self.assertEqual(found["programSource"], "Homebrew")
+        self.assertIn("not installed", found["summary"].lower())
+        self.assertIn("16.115.26112915", found["summary"])
+        self.assertEqual(named["action"], "Uninstall Microsoft Powerpoint")
+        self.assertEqual(again["action"], "Uninstall Microsoft Powerpoint")
+        self.assertIn("Microsoft powerpoint", seen)
+        self.assertIn("powerpoint", seen)
+        self.assertEqual(missing["action"], "")
+        self.assertIn("no installed app", missing["summary"].lower())
 
     def test_an_unclear_report_asks_for_detail_and_does_not_queue_agent2(self):
         client = FakeClient([(SOFTWARE_REPLY, [])])

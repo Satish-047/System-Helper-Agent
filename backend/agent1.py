@@ -18,7 +18,16 @@ from pathlib import Path
 from typing import Any
 
 import windows_repairs
-from actions import BLOCKED_NAMES, VENDOR_NAMES, install_action, matching_products, uninstall_action
+from actions import (
+    BLOCKED_NAMES,
+    VENDOR_NAMES,
+    _kind,
+    install_action,
+    local_cask_matches,
+    matching_products,
+    uninstall_action,
+    vendor_support_roots,
+)
 from activity import console, model_where, note
 from runs import TaskStopped
 from ai_client import AIClient, ToolCall
@@ -72,6 +81,14 @@ _FAULT_WORDS = (
     "unable",
     "not supported",
     "disconnect",
+)
+
+# These reports are a fault even though they do not contain a fault word.
+# "describe bluetooth configure" is not one of them.
+_CONFIGURATION_TASKS = (
+    "wifi configuration",
+    "wi-fi configuration",
+    "bluetooth configuration",
 )
 
 _GENERIC_NAMES = {
@@ -430,9 +447,8 @@ def investigate(case: dict, client: AIClient | None = None) -> dict[str, Any]:
     """Classify the report, then check only what that class needs."""
     report = str(case.get("report", "")).strip()
     correction = str(case.get("correction", "")).strip()
-    text = correction or report
+    route, subject, text = _route_with_correction(report, correction)
     logs = relevant_logs(case)
-    route, subject = _route(text)
     console(
         "Agent 1",
         f"step start case={case.get('id')} route={route} subject={subject!r} "
@@ -440,7 +456,6 @@ def investigate(case: dict, client: AIClient | None = None) -> dict[str, Any]:
     )
     note("Agent 1 · reading your report", "Agent 1 · Investigating")
     if logs:
-        note("Agent 1 · read earlier cases", "Agent 1 · Investigating")
         console("Agent 1", f"step earlier logs count={len(logs)}")
     if route == "install" and subject and not _blocked_name(subject):
         findings = _install_proposal(subject)
@@ -448,7 +463,7 @@ def investigate(case: dict, client: AIClient | None = None) -> dict[str, Any]:
         findings = (
             _ask_for_program()
             if not subject or _blocked_name(subject)
-            else _uninstall_proposal(subject, logs, text, case.get("appRoots"))
+            else _uninstall_proposal(subject, logs, text, case.get("appRoots"), case.get("supportRoots"))
         )
     elif route == "fault" or _logs_are_major(logs):
         findings = _fault_finding(case, report, correction, logs, client)
@@ -470,14 +485,62 @@ def investigate(case: dict, client: AIClient | None = None) -> dict[str, Any]:
     return findings
 
 
+def _route_with_correction(report: str, correction: str) -> tuple[str, str, str]:
+    """Keep an install or uninstall when the user only adds a follow-up.
+
+    "It is already installed" and "check again" do not replace the original
+    request. A new install or uninstall sentence does.
+    """
+    report_route, report_subject = _route(report)
+    if not correction:
+        return report_route, report_subject, report
+    correction_route, correction_subject = _route(correction)
+    if correction_route in {"install", "uninstall"} and correction_subject:
+        return correction_route, correction_subject, correction
+    if report_route in {"install", "uninstall"}:
+        clearer = _clearer_subject(report_subject, correction)
+        if clearer:
+            return report_route, clearer, report
+        return report_route, report_subject, report
+    if correction_route != "unclear":
+        return correction_route, correction_subject, correction
+    return report_route, report_subject, report
+
+
+def _clearer_subject(subject: str, correction: str) -> str:
+    """A short follow-up name replaces the search name. A sentence does not.
+
+    "Microsoft powerpoint" refines "powerpoint". "check again" and a long
+    note such as "it is already installed" stay on the original name.
+    """
+    words = correction.split()
+    if not subject or not 1 <= len(words) <= 4:
+        return ""
+    fillers = {
+        "check", "again", "please", "it", "is", "the", "a", "an", "already",
+        "installed", "system", "in", "on", "my", "this",
+    }
+    if any(word.casefold() in fillers for word in words):
+        return ""
+    if not all(word.replace("-", "").isalnum() for word in words):
+        return ""
+    subject_words = set(subject.casefold().split())
+    correction_words = {word.casefold() for word in words}
+    if subject.casefold() in correction.casefold() or subject_words & correction_words:
+        return " ".join(words)
+    return ""
+
+
 def _route(text: str) -> tuple[str, str]:
     """install, uninstall, fault, or unclear, plus the program name when there is one."""
     installed = install_action(text)
     if installed:
         return "install", installed.split(" ", 1)[1]
-    removed = uninstall_action(text)
-    if removed:
-        return "uninstall", removed.split(" ", 1)[1]
+    if _kind(text) == "uninstall":
+        removed = uninstall_action(text)
+        if removed:
+            return "uninstall", removed.split(" ", 1)[1]
+        return "uninstall", ""
     lowered = text.lower()
     if "uninstall" in lowered or "remove the program" in lowered or "remove the app" in lowered:
         return "uninstall", ""
@@ -487,8 +550,10 @@ def _route(text: str) -> tuple[str, str]:
 
 
 def _looks_like_fault(text: str) -> bool:
-    lowered = text.lower()
-    return any(word in lowered for word in _FAULT_WORDS)
+    lowered = " ".join(text.lower().split())
+    if any(word in lowered for word in _FAULT_WORDS):
+        return True
+    return any(phrase in lowered for phrase in _CONFIGURATION_TASKS)
 
 
 def _logs_are_major(logs: list[str]) -> bool:
@@ -562,17 +627,36 @@ def _install_proposal(name: str) -> dict[str, Any]:
     )
 
 
-def _uninstall_proposal(name: str, logs: list[str], report: str = "", roots: list | None = None) -> dict[str, Any]:
+def _uninstall_proposal(
+    name: str,
+    logs: list[str],
+    report: str = "",
+    roots: list | None = None,
+    support_roots: list | None = None,
+) -> dict[str, Any]:
     """Search the installed programs in code, then ask. Agent 1 does not remove them.
 
     A vendor, the word "all", or more than one match is a search. A model
-    timeout cannot skip the search, because the model is not asked.
+    timeout cannot skip the search, because the model is not asked. The
+    vendor support folder is part of the search.
     """
     note(f"Agent 1 · checking installed apps matching {name}", "Agent 1 · Investigating")
-    products = matching_products(name, roots)
+    visible = matching_products(name, roots)
+    if support_roots is not None:
+        folders = support_roots
+    elif roots is None:
+        folders = vendor_support_roots(name)
+    else:
+        folders = []
+    support = matching_products(name, folders) if folders else []
+    visible_keys = {item.casefold() for item in visible}
+    support_only = [item for item in support if item.casefold() not in visible_keys]
+    products = sorted(set(visible + support), key=str.casefold)
     console("Agent 1", f"step matching products {products}")
     asks_all = bool(re.search(r"\ball\b", report or "", re.IGNORECASE))
     vendor = name.casefold() in VENDOR_NAMES
+    if support_only:
+        return _suggest_removal(name, products, includes_support=True)
     if len(products) > 1 or ((vendor or asks_all) and len(products) != 1):
         return _suggest_removal(name, products)
     if len(products) == 1:
@@ -581,19 +665,74 @@ def _uninstall_proposal(name: str, logs: list[str], report: str = "", roots: lis
     console("Agent 1", f"step program_status {status}")
     if status.get("installed") and name.casefold() not in VENDOR_NAMES:
         return _one_removal(name, logs, roots, status)
+    # A test passes app roots so it never reads this computer's Caskroom.
+    casks = [] if roots is not None else local_cask_matches(name)
+    console("Agent 1", f"step matching casks {[item.get('token') for item in casks]}")
+    if casks:
+        if len(casks) == 1 and name.casefold() not in VENDOR_NAMES and not asks_all:
+            return _cask_removal(casks[0])
+        return _cask_choices(casks)
     summary = f"No installed app matching {name} was found."
     return _blank(classification="software", summary=summary, programName="", programNames=[], identified=False)
 
 
-def _suggest_removal(name: str, products: list[str]) -> dict[str, Any]:
+def _cask_removal(record: dict[str, str]) -> dict[str, Any]:
+    """Offer the downloaded Homebrew package. The application is still absent."""
+    name = record.get("name") or record.get("token") or ""
+    version = str(record.get("version") or "").strip()
+    named = f"{name} {version}".strip()
+    summary = (
+        f"Homebrew has {named} downloaded, and the application is not installed. "
+        "I can remove that Homebrew package."
+    )
+    return _blank(
+        classification="software",
+        summary=summary,
+        action=f"Uninstall {name}",
+        actionDetail=f"This will remove the Homebrew package {record.get('token') or name} from this computer.",
+        advice="",
+        programName=name,
+        programVersion=version,
+        programSource=str(record.get("source") or "Homebrew"),
+        programNames=[name],
+        identified=True,
+    )
+
+
+def _cask_choices(records: list[dict[str, str]]) -> dict[str, Any]:
+    names = [str(item.get("name") or item.get("token") or "") for item in records if item.get("name") or item.get("token")]
+    listed = _join_names(names)
+    summary = (
+        f"I found these Homebrew packages: {listed}. The applications are not installed. "
+        "Should I remove these?"
+    )
+    return _blank(
+        classification="software",
+        summary=summary,
+        action=f"Remove {listed}",
+        actionDetail=summary,
+        advice="",
+        programName="",
+        programNames=names,
+        identified=True,
+    )
+
+
+def _suggest_removal(name: str, products: list[str], includes_support: bool = False) -> dict[str, Any]:
     """Name the real programs and wait. The vendor word is not the action."""
     if not products:
         summary = f"No installed app matching {name} was found."
         return _blank(classification="software", summary=summary, programName="", programNames=[], identified=False)
-    if len(products) == 1:
+    if len(products) == 1 and not includes_support:
         return _one_removal(products[0], [])
     listed = _join_names(products)
-    summary = f"I found these apps: {listed}. Should I remove these?"
+    if includes_support:
+        summary = (
+            f"I found these apps: {listed}. Some of them do not appear in Choose Application "
+            "because they are installed in the vendor support folder. Should I remove these?"
+        )
+    else:
+        summary = f"I found these apps: {listed}. Should I remove these?"
     return _blank(
         classification="software",
         summary=summary,
@@ -857,7 +996,64 @@ def relevant_logs(case: dict) -> list[str]:
 
 def _other_case(text: object) -> bool:
     lowered = str(text or "").lower()
-    return "previous logs" in lowered or "earlier case" in lowered
+    return any(marker in lowered for marker in ("previous log", "earlier case", "earlier log"))
+
+
+def _problem_words(text: str) -> set[str]:
+    """Words that can tie an old log to this report. Fillers never match."""
+    skip = {
+        "please", "check", "issue", "issues", "problem", "problems", "when", "have",
+        "make", "call", "just", "this", "that", "with", "from", "your", "about",
+        "after", "before", "still", "into", "they", "them", "been", "will", "would",
+        "could", "should", "what", "which", "where", "there", "their", "getting",
+        "down", "laptop", "computer", "system", "machine", "because", "while",
+    }
+    short = {"slow", "fail", "disk", "full", "wifi"}
+    words = set(re.findall(r"[a-z0-9]{4,}", text.lower()))
+    return {word for word in words if word not in skip and (len(word) >= 5 or word in short)}
+
+
+def _log_names_a_cause(line: str) -> bool:
+    """A repeated complaint is not a cause. A full disk or a crash is."""
+    lowered = line.lower()
+    markers = (
+        "not installed",
+        "disk was full",
+        "disk is full",
+        "disk full",
+        "kernel panic",
+        "memory pressure",
+        "permission denied",
+        "timed out",
+        "timeout",
+        "crash",
+        "no network",
+        "network is down",
+        "driver",
+        "corrupt",
+        "not found",
+    )
+    return any(marker in lowered for marker in markers)
+
+
+def _relevant_logs(text: str, logs: list[str]) -> list[str]:
+    """Earlier lines that name a cause for this report, not the same complaint."""
+    words = _problem_words(text)
+    if not words:
+        return []
+    found = []
+    for line in logs:
+        lowered = line.lower()
+        if _log_names_a_cause(lowered) and any(word in lowered for word in words):
+            found.append(line)
+    return found
+
+
+def _same_problem(report: str, correction: str, checks: dict[str, Any], logs: list[str]) -> bool:
+    """True when a check or an earlier log already names this report."""
+    if _checks_name_fault(checks):
+        return True
+    return bool(_relevant_logs(f"{report} {correction}", logs))
 
 
 def _this_case_only(text: object) -> str:
@@ -928,18 +1124,25 @@ def _ask_model(
             response = client.chat(messages, tools=None, temperature=0.2, max_tokens=900)
             parsed = _parse_model_text(response.text)
             console("Agent 1", f"step model text-only parse summary={parsed.get('summary')!r} action={parsed.get('action')!r}")
-        if allow_search and not parsed.get("identified") and not searched and not found_logs:
-            console("Agent 1", "step error still unidentified; searching the web and asking the model again")
+        # Logs and checks come first. A public search runs only when neither
+        # names this problem. Advice is allowed only after that search.
+        local = _same_problem(report, correction, checks, found_logs)
+        console("Agent 1", f"step logs name a cause={local}")
+        if allow_search and not local and not searched:
+            console("Agent 1", "step logs and checks did not name the problem; searching the web")
             result = web_search(correction or report or "computer problem diagnosis")
             searched = True
             messages.append({
                 "role": "user",
-                "content": "The error is still not identified. Use these public search results and answer again.\n"
+                "content": "The logs and checks did not name this problem. These are the public search results. "
+                "Answer again. Advice is allowed now, as short steps. Do not mention earlier cases or previous logs.\n"
                 + json.dumps(result),
             })
             response = client.chat(messages, tools=None, temperature=0.2, max_tokens=900)
             parsed = _parse_model_text(response.text)
             console("Agent 1", f"step after web search summary={parsed.get('summary')!r} action={parsed.get('action')!r}")
+        if not searched:
+            parsed["advice"] = ""
         if not parsed.get("summary"):
             # The model often chats instead of answering. Ask one last time for
             # the JSON object only, so the window gets a usable answer.
@@ -1011,9 +1214,11 @@ def _agent_prompt() -> str:
         "You are Agent 1 in System Helper. Talk to the user about a problem on their computer. "
         "You explain a fault. You do not decide which checks to run, and you do not install or remove anything. "
         "Mention a check only when it found an issue. "
-        "Read previous logs and related cases before anything else. "
-        "If those logs and the checks do not identify the error, call "
-        "web_search and, when a result is useful, web_browse. Do not change the computer. "
+        "Read the earlier logs first, and use one only when it describes the same problem as this message. "
+        "Never copy a log, an earlier case, or the words Previous logs into summary, evidence, or advice. "
+        "If the logs and the checks do not name this problem, a public search is next. "
+        "Leave advice empty until those public search results are in the conversation. Advice is the last option. "
+        "Do not change the computer. "
         "The report names this computer's model and operating system version, and web_search adds "
         "them to every query. Recommend only a fix, driver, or program version that supports them. "
         "When the user wants a program removed, set action to 'Uninstall <name>'. "
@@ -1023,12 +1228,14 @@ def _agent_prompt() -> str:
         "Mention a crash only when the crash file's program name appears in the user's report. "
         f"{built_in}"
         "action is the change this computer will perform after approval. "
-        "Put manual steps in advice only when this account cannot make the change. "
+        "Put manual steps in advice only after a public search, and only when this account cannot make the change. "
         "Reply with one JSON object only, using these keys: "
         "classification (software, hardware, mixed, or unknown), "
-        "summary (a direct message to the user), evidence (list of strings), "
+        "summary (one short sentence to the user, not a paragraph), evidence (list of strings), "
         "action (one proposed fix, or an empty string), actionDetail, advice, "
-        "identified (true only when you can name the error)."
+        "identified (true only when you can name the error). "
+        "When advice is needed, write at most five short steps, one step on each line, numbered 1. 2. 3. "
+        "Do not write the advice as a paragraph."
     )
 
 
@@ -1037,10 +1244,10 @@ def _user_prompt(report: str, correction: str, checks: dict[str, Any], logs: lis
     if correction:
         lines.append(f"The user added: {correction}")
     if logs:
-        lines.append("Previous logs and related cases:")
+        lines.append("Earlier logs for matching only. Do not repeat these lines in the answer:")
         lines.extend(f"- {item}" for item in logs)
     else:
-        lines.append("Previous logs: none relevant, so the public web may be used if the checks are not enough.")
+        lines.append("No earlier log matches this report.")
     computer = machine_label(detail=True)
     if computer:
         lines.append(f"This computer: {computer}")
@@ -1083,7 +1290,7 @@ def _parse_model_text(text: str) -> dict[str, Any]:
         identified = classification != "unknown" and bool(data.get("summary"))
     # Never present the model's scratch reasoning as an answer. If no JSON
     # object came back, leave the summary empty so the window asks for details.
-    summary = str(data.get("summary") or "").strip()
+    summary = _short_summary(data.get("summary"))
     evidence = [str(item) for item in data.get("evidence", []) if str(item).strip()] if isinstance(data.get("evidence"), list) else []
     return {
         "classification": classification,
@@ -1091,9 +1298,44 @@ def _parse_model_text(text: str) -> dict[str, Any]:
         "evidence": evidence,
         "action": str(data.get("action") or ""),
         "actionDetail": str(data.get("actionDetail") or data.get("action_detail") or ""),
-        "advice": str(data.get("advice") or ""),
+        "advice": _step_lines(data.get("advice")),
         "identified": identified,
     }
+
+
+def _short_summary(text: object) -> str:
+    """The first sentence only. A thank-you paragraph is not the finding."""
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return ""
+    sentence = re.split(r"(?<=[.!?])\s+", cleaned)[0].strip()
+    return sentence[:180]
+
+
+def _step_lines(text: object) -> str:
+    """Turn a paragraph of advice into a short numbered list."""
+    if isinstance(text, list):
+        raw = "\n".join(str(item).strip() for item in text if str(item).strip())
+    else:
+        raw = str(text or "").strip()
+    if not raw:
+        return ""
+    pieces = []
+    for line in raw.splitlines():
+        cleaned = re.sub(r"^\s*(?:\d+[.)]|[-*])\s*", "", line).strip()
+        if cleaned:
+            pieces.append(cleaned)
+    if len(pieces) <= 1:
+        blob = pieces[0] if pieces else ""
+        pieces = [part.strip() for part in re.split(r"(?<=[.!?])\s+", blob) if part.strip()]
+    steps = []
+    for piece in pieces:
+        if re.match(r"^(please try|i recommend|here are|try the following|you can do this)\b", piece, re.IGNORECASE):
+            continue
+        if piece not in steps:
+            steps.append(piece)
+    steps = steps[:5]
+    return "\n".join(f"{index}. {step}" for index, step in enumerate(steps, start=1))
 
 
 def _findings_from_model(parsed: dict[str, Any], checks: dict[str, Any], searched: bool) -> dict[str, Any]:
@@ -1124,14 +1366,12 @@ def _visible_evidence(checks: dict[str, Any], extra: list[str]) -> list[str]:
     for check in checks.values():
         for item in check.get("issues") or []:
             text = " ".join(str(item).split())
-            if text and text not in seen:
+            if text and text not in seen and not _other_case(text) and not _is_clear_note(text):
                 seen.add(text)
                 evidence.append(text[:240])
     for item in extra:
         text = " ".join(str(item).split())
-        if not text or text in seen:
-            continue
-        if _is_clear_note(text):
+        if not text or text in seen or _other_case(text) or _is_clear_note(text):
             continue
         seen.add(text)
         evidence.append(text[:240])

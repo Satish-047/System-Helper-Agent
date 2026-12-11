@@ -54,6 +54,20 @@ class Agent3Tests(unittest.TestCase):
         self.assertIn("no self-test", gone["summary"])
         self.assertTrue(gone["fallback"])
 
+    def test_advice_with_no_repair_passes_when_the_user_says_it_is_gone(self):
+        case = {
+            "report": "please check my laptop is getting slow down",
+            "action": "",
+            "classification": "mixed",
+            "pendingTask": "test",
+        }
+        gone = verify(case, passed=True, client=None)
+        remains = verify(case, passed=False, client=None)
+        self.assertTrue(gone["passed"])
+        self.assertEqual(gone["failedCheck"], "")
+        self.assertFalse(remains["passed"])
+        self.assertEqual(remains["failedCheck"], "the original symptom still present")
+
     def test_user_saying_the_problem_remains_overrides_the_model(self):
         client = FakeClient('{"passed": true, "suitable": true, "summary": "It looks fine.", "evidence": []}')
         result = verify({"report": "The app will not open", "pendingTask": "test"}, passed=False, client=client)

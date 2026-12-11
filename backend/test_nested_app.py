@@ -111,7 +111,9 @@ class NestedAppTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             empty = Path(folder) / "Applications"
             empty.mkdir()
-            with patch("tools.macos_app_roots", return_value=[empty]), patch("tools.shutil.which", return_value=None):
+            with patch("tools.macos_app_roots", return_value=[empty]), patch("tools.shutil.which", return_value=None), patch(
+                "actions.vendor_support_roots", return_value=[]
+            ):
                 missing = program_status("Creative Cloud")
                 declined = _uninstall_approved({"action": "Uninstall Creative Cloud", "programName": "Creative Cloud"}, "Uninstall Creative Cloud")
             self.assertFalse(missing["installed"])
